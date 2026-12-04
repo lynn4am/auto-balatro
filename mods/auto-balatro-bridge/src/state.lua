@@ -400,6 +400,10 @@ function M.is_ready_for_input()
   if G.STATE == G.STATES.GAME_OVER or G.STATE == G.STATES.MENU then
     return (G.screenwipe == nil)
   end
+  -- Allow `continue_endless` when Ante 8 victory overlay is displayed
+  if G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil then
+    return (G.screenwipe == nil)
+  end
   if G.CONTROLLER and (G.CONTROLLER.locked == true or (G.CONTROLLER.locks and G.CONTROLLER.locks.frame == true)) then
     return false
   end
@@ -424,10 +428,13 @@ function M.get_gamestate(opts)
   end
 
   local phase_name = M.get_state_name(G.STATE)
+  local win_screen_active = (G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil and G.STATE == G.STATES.ROUND_EVAL) or false
   local res = {
     phase = phase_name,
     stage = (G.STAGE == G.STAGES.RUN and "RUN") or (G.STAGE == G.STAGES.MAIN_MENU and "MAIN_MENU") or "OTHER",
     is_pack_phase = M.is_pack_state(G.STATE),
+    win_screen_active = win_screen_active,
+    overlay_active = (G.OVERLAY_MENU ~= nil),
     ready_for_input = M.is_ready_for_input(),
   }
 
@@ -460,6 +467,20 @@ function M.get_gamestate(opts)
     end
   end
 
+  -- Last Tarot/Planet used (for The Fool memory)
+  local last_tp_key = gm.last_tarot_planet
+  local last_tp_name = nil
+  if last_tp_key and G.P_CENTERS and G.P_CENTERS[last_tp_key] then
+    local proto = G.P_CENTERS[last_tp_key]
+    last_tp_name = proto.name
+    if type(localize) == "function" and proto.set then
+      local ok_loc, loc_name = pcall(localize, { type = "name_text", key = proto.key, set = proto.set })
+      if ok_loc and type(loc_name) == "string" and loc_name ~= "" then
+        last_tp_name = loc_name
+      end
+    end
+  end
+
   res.run = {
     ante = (gm.round_resets and gm.round_resets.ante) or 0,
     round = gm.round or 0,
@@ -478,6 +499,8 @@ function M.get_gamestate(opts)
     skips = gm.skips or 0,
     probabilities_normal = (gm.probabilities and gm.probabilities.normal) or 1,
     starting_deck_size = (gm.starting_deck_size) or 52,
+    last_tarot_planet_key = last_tp_key,
+    last_tarot_planet_name = last_tp_name,
     used_vouchers = json.array(vouchers),
     consumeable_usage_total = usage,
   }
@@ -568,6 +591,72 @@ function M.get_gamestate(opts)
 
   res.discard_count = (G.discard and G.discard.cards and #G.discard.cards) or 0
   res.playing_cards_total = (G.playing_cards and #G.playing_cards) or 0
+
+  -- Full deck summary from G.playing_cards (strictly unordered public aggregate: survives SHOP/PACK/BLIND_SELECT)
+  if type(G.playing_cards) == "table" then
+    local suit_counts = { H = 0, D = 0, C = 0, S = 0 }
+    local rank_counts = {}
+    local enh_counts = {}
+    local seal_counts = {}
+    local ed_counts = {}
+    local special_cards = {}
+    for _, pc in ipairs(G.playing_cards) do
+      local base = pc.base or {}
+      local ab = pc.ability or {}
+      local key = (pc.config and pc.config.center_key) or ""
+      local s_short = base.suit and SUIT_SHORT[base.suit] or nil
+      local r_short = base.value and RANK_SHORT[base.value] or nil
+      local is_stone = (key == "m_stone" or ab.effect == "Stone Card")
+      if not is_stone then
+        if s_short and suit_counts[s_short] ~= nil then
+          suit_counts[s_short] = suit_counts[s_short] + 1
+        end
+        if r_short then
+          rank_counts[r_short] = (rank_counts[r_short] or 0) + 1
+        end
+      end
+      local enh = nil
+      if key ~= "" and key ~= "c_base" and (ab.set == "Enhanced" or string.sub(key, 1, 2) == "m_") then
+        enh = key
+        enh_counts[enh] = (enh_counts[enh] or 0) + 1
+      end
+      local ed = extract_edition(pc.edition)
+      if ed then
+        ed_counts[ed] = (ed_counts[ed] or 0) + 1
+      end
+      if pc.seal then
+        seal_counts[pc.seal] = (seal_counts[pc.seal] or 0) + 1
+      end
+      if enh or ed or pc.seal then
+        special_cards[#special_cards + 1] = {
+          rank = is_stone and "Stone" or (r_short or "?"),
+          suit = is_stone and "" or (s_short or ""),
+          rank_id = is_stone and 0 or (base.id or 0),
+          enhancement = enh,
+          edition = ed,
+          seal = pc.seal or nil,
+        }
+      end
+    end
+    table.sort(special_cards, function(a, b)
+      if a.suit ~= b.suit then
+        return a.suit < b.suit
+      end
+      if a.rank_id ~= b.rank_id then
+        return a.rank_id > b.rank_id
+      end
+      return (a.enhancement or "") < (b.enhancement or "")
+    end)
+    res.full_deck_summary = {
+      total_cards = #G.playing_cards,
+      suit_counts = suit_counts,
+      rank_counts = rank_counts,
+      enhancement_counts = enh_counts,
+      seal_counts = seal_counts,
+      edition_counts = ed_counts,
+      special_cards = json.array(special_cards),
+    }
+  end
 
   -- Shop & Booster Packs
   if G.STATE == G.STATES.SHOP or (G.shop_jokers and G.shop_jokers.cards and #G.shop_jokers.cards > 0) then

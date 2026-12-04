@@ -378,6 +378,24 @@ ENDPOINTS.skip_blind = function(params)
   end, 10.0)
 end
 
+-- Dismiss Ante 8 victory overlay to continue into Endless Mode
+ENDPOINTS.continue_endless = function(params)
+  params = params or {}
+  if not G or not G.GAME or G.GAME.won ~= true or G.OVERLAY_MENU == nil then
+    return err_resp("INVALID_STATE", "Win overlay is not currently active")
+  end
+  if not G.FUNCS or type(G.FUNCS.exit_overlay_menu) ~= "function" then
+    return err_resp("INTERNAL_ERROR", "exit_overlay_menu callback not available")
+  end
+  G.FUNCS.exit_overlay_menu()
+  if params.wait == false then
+    return ok_immediate({ action_performed = "continue_endless", settled = false })
+  end
+  return ok_deferred(function()
+    return G.OVERLAY_MENU == nil and state_mod.is_ready_for_input()
+  end, 8.0)
+end
+
 -- Cash out after beating blind -> enters SHOP
 ENDPOINTS.cash_out = function(params)
   params = params or {}
@@ -419,13 +437,15 @@ ENDPOINTS.reroll = function(params)
   if (G.GAME.dollars - cost) < max_debt then
     return err_resp("NOT_ALLOWED", string.format("Insufficient funds to reroll (cost $%d, have $%d)", cost, G.GAME.dollars))
   end
+  local prev_dollars = G.GAME.dollars or 0
   G.FUNCS.reroll_shop(nil)
   if params.wait == false then
     return ok_immediate({ action_performed = "reroll", settled = false })
   end
   return ok_deferred(function()
     local rerolling = G.CONTROLLER and G.CONTROLLER.locks and G.CONTROLLER.locks.shop_reroll
-    return (not rerolling) and state_mod.is_ready_for_input() and G.STATE == G.STATES.SHOP
+    local money_settled = (cost == 0) or ((G.GAME.dollars or 0) < prev_dollars)
+    return (not rerolling) and money_settled and state_mod.is_ready_for_input() and G.STATE == G.STATES.SHOP
   end, 6.0)
 end
 
@@ -463,6 +483,8 @@ ENDPOINTS.buy = function(params)
   end
 
   local prev_count = #area.cards
+  local prev_dollars = G.GAME.dollars or 0
+  local expected_cost = card.cost or 0
   if area_name == "vouchers" or area_name == "boosters" then
     local mock_btn = { config = { ref_table = card, id = "buy_and_use" } }
     if card.children and card.children.buy_button and card.children.buy_button.definition then
@@ -486,10 +508,11 @@ ENDPOINTS.buy = function(params)
     if not state_mod.is_ready_for_input() then
       return false
     end
+    local money_settled = (expected_cost <= 0) or ((G.GAME.dollars or 0) < prev_dollars)
     if area_name == "boosters" then
-      return state_mod.is_pack_state(G.STATE) and G.pack_cards and #G.pack_cards.cards > 0
+      return money_settled and state_mod.is_pack_state(G.STATE) and G.pack_cards and #G.pack_cards.cards > 0
     end
-    return G.STATE == G.STATES.SHOP and (#area.cards < prev_count)
+    return money_settled and G.STATE == G.STATES.SHOP and (#area.cards < prev_count)
   end, 8.0)
 end
 
@@ -510,13 +533,16 @@ ENDPOINTS.sell = function(params)
     return err_resp("NOT_ALLOWED", "Cannot sell an Eternal card")
   end
   local prev_count = #area.cards
+  local prev_dollars = G.GAME.dollars or 0
+  local expected_gain = card.sell_cost or 0
   G.FUNCS.sell_card({ config = { ref_table = card } })
 
   if params.wait == false then
     return ok_immediate({ action_performed = "sell", settled = false })
   end
   return ok_deferred(function()
-    return state_mod.is_ready_for_input() and #area.cards < prev_count
+    local money_settled = (expected_gain <= 0) or ((G.GAME.dollars or 0) > prev_dollars)
+    return money_settled and state_mod.is_ready_for_input() and #area.cards < prev_count
   end, 5.0)
 end
 
