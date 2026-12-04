@@ -36,6 +36,19 @@ name = "auto_balatro"
 [[patches]]
 [patches.pattern]
 target = "main.lua"
+pattern = "G:start_up()"
+position = "before"
+payload = '''
+local _ab_boot_ok, _ab_boot = pcall(require, "auto_balatro")
+if _ab_boot_ok and _ab_boot and _ab_boot.install_display_guard then
+    pcall(_ab_boot.install_display_guard)
+end
+'''
+match_indent = true
+
+[[patches]]
+[patches.pattern]
+target = "main.lua"
 pattern = "G:update(dt)"
 position = "after"
 payload = '''
