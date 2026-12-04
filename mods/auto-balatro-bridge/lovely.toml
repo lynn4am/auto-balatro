@@ -1,0 +1,50 @@
+[manifest]
+version = "0.1.0"
+dump_lua = false
+priority = 10
+
+[[patches]]
+[patches.module]
+source = "src/json.lua"
+before = "main.lua"
+name = "auto_balatro.json"
+
+[[patches]]
+[patches.module]
+source = "src/state.lua"
+before = "main.lua"
+name = "auto_balatro.state"
+
+[[patches]]
+[patches.module]
+source = "src/actions.lua"
+before = "main.lua"
+name = "auto_balatro.actions"
+
+[[patches]]
+[patches.module]
+source = "src/server.lua"
+before = "main.lua"
+name = "auto_balatro.server"
+
+[[patches]]
+[patches.module]
+source = "src/init.lua"
+before = "main.lua"
+name = "auto_balatro"
+
+[[patches]]
+[patches.pattern]
+target = "main.lua"
+pattern = "G:update(dt)"
+position = "after"
+payload = '''
+local _ab_ok, _ab = pcall(require, "auto_balatro")
+if _ab_ok and _ab and _ab.update then
+    local _u_ok, _u_err = pcall(_ab.update, dt)
+    if not _u_ok then
+        print("[auto-balatro] update error: " .. tostring(_u_err))
+    end
+end
+'''
+match_indent = true
