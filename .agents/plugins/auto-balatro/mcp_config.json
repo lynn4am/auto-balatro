@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "auto-balatro": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ROOT=\"$(cd ../../.. && pwd)\"; exec uv --directory \"$ROOT\" run auto-balatro mcp"
+      ]
+    }
+  }
+}

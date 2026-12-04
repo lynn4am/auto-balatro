@@ -1,0 +1,12 @@
+{
+  "name": "auto-balatro",
+  "displayName": "Auto Balatro Co-Pilot",
+  "description": "Advisor-first AI Co-pilot and MCP server for playing Balatro together via a non-intrusive Lovely Lua bridge.",
+  "logo": "assets/logo.svg",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Analyze my current hand, explain the highest-scoring line, and highlight the recommended cards in game",
+    "Compare my exact discard probabilities for hitting a Flush vs. a Straight this round",
+    "Review the current shop options and recommend a buy/reroll plan while keeping my $25 interest cap"
+  ]
+}
