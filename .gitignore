@@ -1,0 +1,27 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Never commit copyrighted game packages, saves, or downloaded injector binaries
+*.love
+*.app/
+*.dylib
+*.dll
+*.so
+*.exe
+local_game/
+balatro_dump/
+.balatro/
