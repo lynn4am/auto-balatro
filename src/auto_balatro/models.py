@@ -204,6 +204,8 @@ class RunInfoModel(BaseModel):
     skips: int = 0
     probabilities_normal: float = 1.0
     starting_deck_size: int = 52
+    last_tarot_planet_key: str | None = None
+    last_tarot_planet_name: str | None = None
     used_vouchers: list[str] = Field(default_factory=list)
     consumeable_usage_total: dict[str, int] = Field(default_factory=dict)
 
@@ -241,10 +243,43 @@ class BlindsContainerModel(BaseModel):
     blind_on_deck: str | None = None
 
 
+class SpecialDeckCardModel(BaseModel):
+    rank: str = "?"
+    suit: str = ""
+    rank_id: int = 0
+    enhancement: str | None = None
+    edition: str | None = None
+    seal: str | None = None
+
+    def short_label(self) -> str:
+        sym = SUIT_SYMBOLS.get(self.suit, self.suit)
+        tags: list[str] = []
+        if self.enhancement and self.enhancement != "m_stone":
+            tags.append(self.enhancement.replace("m_", ""))
+        if self.edition:
+            tags.append(self.edition)
+        if self.seal:
+            tags.append(f"{self.seal}Seal")
+        mod_str = f"({'/'.join(tags)})" if tags else ""
+        return f"Stone{mod_str}" if self.rank == "Stone" else f"{self.rank}{sym}{mod_str}"
+
+
+class FullDeckSummaryModel(BaseModel):
+    total_cards: int = 0
+    suit_counts: dict[str, int] = Field(default_factory=dict)
+    rank_counts: dict[str, int] = Field(default_factory=dict)
+    enhancement_counts: dict[str, int] = Field(default_factory=dict)
+    seal_counts: dict[str, int] = Field(default_factory=dict)
+    edition_counts: dict[str, int] = Field(default_factory=dict)
+    special_cards: list[SpecialDeckCardModel] = Field(default_factory=list)
+
+
 class GameStateModel(BaseModel):
     phase: str = "UNKNOWN"
     stage: str = "OTHER"
     is_pack_phase: bool = False
+    win_screen_active: bool = False
+    overlay_active: bool = False
     ready_for_input: bool = False
     run: RunInfoModel = Field(default_factory=RunInfoModel)
     current_round: CurrentRoundModel = Field(default_factory=CurrentRoundModel)
@@ -256,6 +291,7 @@ class GameStateModel(BaseModel):
     deck_remaining: CardAreaModel = Field(default_factory=CardAreaModel)
     discard_count: int = 0
     playing_cards_total: int = 52
+    full_deck_summary: FullDeckSummaryModel | None = None
     shop: ShopModel | None = None
     pack: PackModel | None = None
 

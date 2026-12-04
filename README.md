@@ -43,15 +43,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep-dive internals, scorin
   - Requires only [lovely-injector](https://github.com/ethangreen-dev/lovely-injector)—no `Steamodded` installation needed (while remaining compatible if you already use `Steamodded`).
   - **100% Vanilla Experience**: Preserves your audio, CRT shaders, VSync, and game speed untouched.
   - **Fair-Play Information Firewall**: Reads live scaling Joker counters and your currently highlighted hand cards in `<2ms`, while canonically sorting `G.deck` remaining cards and masking face-down cards (`facing == "back"`) so hidden draw order is never leaked.
-- **Deterministic Tactical Engine (`~4ms`, Zero LLM Mental Arithmetic)**
-  - Evaluates all $\le 218$ legal 1–5 card plays per Balatro `1.0.1o`'s 5-phase scoring pipeline (Four Fingers, Shortcut, Splash, Stone/Wild/Glass/Steel cards, Red Seals, Hanging Chad / Photograph / Mime / Baron retriggers, Blueprint / Brainstorm chains, Baseball Card, Observatory, Plasma Deck, and Boss Blind rules).
-  - Surfaces **left-to-right Joker & hand card ordering optimizations** and **value-maximizing lethal plays** (preserving Gold Cards or Blue Seals in hand when lethal is already guaranteed).
-  - Computes exact **hypergeometric discard probabilities** (Flush, Straight, Trips/Full House/Quads outs) and **`$5`–`$25` interest budget** thresholds.
+- **Deterministic Tactical Engine (`~4–12ms`, Zero LLM Mental Arithmetic)**
+  - Evaluates all legal 1–5 card plays (100% exhaustive up to 12-card Turtle Bean hands, plus structure-aware generation for mega-hands) per Balatro `1.0.1o`'s 5-phase scoring pipeline (Four Fingers, Shortcut, Splash, Stone/Wild/Glass/Steel cards, Steel/Stone Joker dynamic tallies, Red Seals, Hanging Chad / Photograph / Mime / Baron retriggers, Blueprint / Brainstorm chains, Baseball Card, Observatory, Plasma Deck, and Boss Blind rules).
+  - Surfaces **left-to-right Joker & hand card ordering optimizations**, **value-maximizing lethal plays** (preserving Gold Cards or Blue Seals), unordered **`deck_summary`** across Shop/Pack phases, and **The Fool** (`last_tarot_planet`) memory.
+  - Computes exact **hypergeometric discard probabilities** for both poker-hand draws and high-ante **value-card fishing** (Steel, Blue/Purple Seals, Glass, Baron Kings), Joker discard alerts (`Trading Card`, `Burnt Joker`, `Mail-In Rebate`, `Ramen`, `Yorick`), and **`$5`–`$25` interest budgets**.
 - **Advisor-First MCP Tool Hierarchy**
-  - `balatro_get_advice_context` *(Read-only)*: Single-call tactical briefing with pre-ranked plays, lethal checks, and draw odds.
-  - `balatro_simulate_play` *(Read-only)*: Exact what-if simulator for custom card subsets, Joker permutations, or hypothetical shop Joker purchases.
+  - `balatro_get_advice_context` *(Read-only)*: Single-call tactical briefing with pre-ranked plays, lethal checks, `WIN_SCREEN` detection, Standard Pack card labels, and draw odds.
+  - `balatro_simulate_play` *(Read-only)*: Exact what-if simulator supporting both live hands and Shop/Buffoon-Pack full-slot Joker swap comparisons (`replace_joker_index` + auto-synthesized representative hands).
   - `balatro_highlight_suggestion` *(Non-destructive UI cue)*: Visually pops up recommended cards inside your live Balatro hand (triggering Balatro's native HUD preview) while leaving the Play/Discard click to you.
-  - `balatro_execute_action` *(Opt-in execution)*: Rearranges cards/Jokers, plays, discards, shops, or selects blinds only when you explicitly ask the agent to act.
+  - `balatro_execute_action` *(Opt-in execution)*: Rearranges cards/Jokers, plays, discards, shops, enters Endless Mode (`continue_endless`), or selects blinds only when you explicitly ask the agent to act.
 
 ---
 

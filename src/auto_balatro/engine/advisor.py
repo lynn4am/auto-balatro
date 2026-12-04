@@ -1,26 +1,81 @@
-"""Advisor briefing builder: enumerates all <=218 legal plays in <15ms and ranks strategic options."""
+"""Advisor briefing builder: enumerates all legal plays in <15ms and ranks strategic options."""
 
 from __future__ import annotations
 
-import itertools
 import time
 from typing import Any
 
 from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary
 from auto_balatro.engine.scorer import (
+    build_scoring_context,
+    generate_candidate_plays,
     score_play,
     suggest_optimal_hand_order,
     suggest_optimal_joker_order,
 )
-from auto_balatro.models import GameStateModel
+from auto_balatro.models import CardModel, GameStateModel
+
+
+def _serialize_card_entry(c: CardModel, *, include_cost: bool = False) -> dict[str, Any]:
+    """Serialize a Shop or Booster Pack card, always exposing rank/suit/label for playing cards."""
+    entry: dict[str, Any] = {
+        "index": c.index,
+        "name": c.name,
+        "key": c.key,
+        "set": c.set,
+    }
+    if c.set in ("Default", "Enhanced") or (c.rank and c.suit):
+        entry["label"] = c.short_label()
+        entry["rank"] = c.rank
+        entry["suit"] = c.suit
+        if c.debuff:
+            entry["debuff"] = True
+    if include_cost:
+        entry["cost"] = c.cost
+    if c.enhancement:
+        entry["enhancement"] = c.enhancement
+    if c.edition:
+        entry["edition"] = c.edition
+    if c.seal:
+        entry["seal"] = c.seal
+    if c.rental:
+        entry["rental"] = True
+    if c.eternal:
+        entry["eternal"] = True
+    if c.perish_tally is not None:
+        entry["perishable"] = c.perish_tally
+    if c.effect_text:
+        entry["effect"] = c.effect_text
+    return entry
+
+
+def _format_deck_summary(state: GameStateModel) -> dict[str, Any] | None:
+    ds = state.full_deck_summary
+    if ds is None:
+        return None
+    special_labels = [sc.short_label() for sc in ds.special_cards]
+    out: dict[str, Any] = {
+        "total_cards": ds.total_cards,
+        "suit_counts": ds.suit_counts,
+        "rank_counts": ds.rank_counts,
+        "enhancement_counts": ds.enhancement_counts,
+        "seal_counts": ds.seal_counts,
+        "edition_counts": ds.edition_counts,
+    }
+    if special_labels:
+        out["special_cards"] = special_labels[:40]
+        if len(special_labels) > 40:
+            out["special_cards_truncated"] = len(special_labels) - 40
+    return out
 
 
 def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any]:
     """Build a compact, pre-calculated Advisor packet for the MCP LLM Co-pilot."""
     t0 = time.perf_counter()
 
+    effective_phase = "WIN_SCREEN" if state.win_screen_active else state.phase
     out: dict[str, Any] = {
-        "phase": state.phase,
+        "phase": effective_phase,
         "ready_for_input": state.ready_for_input,
     }
 
@@ -33,7 +88,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
     chips_target = int(active_blind.chips_target) if active_blind else 0
     chips_remaining = max(0, chips_target - chips_scored)
 
-    out["status"] = {
+    status_block: dict[str, Any] = {
         "ante": state.run.ante,
         "round": state.run.round,
         "deck": state.run.deck_name or state.run.deck_key,
@@ -44,6 +99,12 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         "chips_target": chips_target,
         "chips_remaining_to_win": chips_remaining,
     }
+    if state.run.last_tarot_planet_key:
+        status_block["last_tarot_planet"] = {
+            "key": state.run.last_tarot_planet_key,
+            "name": state.run.last_tarot_planet_name or state.run.last_tarot_planet_key,
+        }
+    out["status"] = status_block
 
     if active_blind and active_blind.name:
         out["active_blind"] = {
@@ -78,8 +139,15 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
     ]
 
     # Phase-specific analysis
-    if state.phase == "SELECTING_HAND" and state.hand.cards:
+    if state.win_screen_active:
+        out["note"] = (
+            "Ante 8 Boss defeated! Victory overlay is open — use `continue_endless` "
+            "(or click Endless Mode in game) to dismiss it and proceed to Round Eval / Endless."
+        )
+    elif state.phase == "SELECTING_HAND" and state.hand.cards:
         hand_cards = state.hand.cards
+        ctx = build_scoring_context(state)
+
         out["hand"] = [
             {
                 "index": c.index,
@@ -95,7 +163,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         highlighted = [c for c in hand_cards if c.highlighted]
         if highlighted:
             held_now = [c for c in hand_cards if not c.highlighted]
-            hl_res = score_play(state, highlighted, held_now)
+            hl_res = score_play(state, highlighted, held_now, ctx=ctx)
             out["player_currently_highlighted"] = {
                 "cards": [c.short_label() for c in highlighted],
                 "indices": [c.index for c in highlighted],
@@ -108,42 +176,42 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 "rng_notes": hl_res.rng_notes,
             }
 
-        # 2. Enumerate ALL legal 1..play_limit subsets strictly in current G.hand order
+        # 2. Enumerate legal subsets (100% exact up to 12 free cards; structure-aware for >12 cards)
         max_play = min(state.hand.highlighted_limit or 5, len(hand_cards))
         forced_cards = [c for c in hand_cards if c.forced_selection]
-        free_cards = [c for c in hand_cards if not c.forced_selection]
+        play_subsets = generate_candidate_plays(
+            hand_cards,
+            max_play,
+            forced_cards,
+            four_fingers=ctx.four_fingers,
+            smeared=ctx.smeared,
+        )
 
         candidates: list[dict[str, Any]] = []
-        min_free = max(0, 1 - len(forced_cards))
-        max_free = max(0, max_play - len(forced_cards))
-        pool = free_cards if len(free_cards) <= 11 else free_cards[:11]
-
-        for r in range(min_free, min(max_free, len(pool)) + 1):
-            for combo in itertools.combinations(pool, r):
-                played = sorted(forced_cards + list(combo), key=lambda c: c.index)
-                played_ids = {id(c) for c in played}
-                held = [c for c in hand_cards if id(c) not in played_ids]
-                res = score_play(state, played, held)
-                if not res.allowed:
-                    continue
-                candidates.append(
-                    {
-                        "indices": [c.index for c in played],
-                        "cards": [c.short_label() for c in played],
-                        "hand_type": res.hand_type,
-                        "level": res.hand_level,
-                        "chips": res.chips,
-                        "mult": res.mult,
-                        "exact_score": res.total_score,
-                        "expected_score": res.expected_score,
-                        "lethal": res.total_score >= chips_remaining,
-                        "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
-                        "blue_seal_planet_if_lethal": res.blue_seal_triggers if (res.total_score >= chips_remaining) else 0,
-                        "rng_notes": res.rng_notes,
-                        "_played_objs": played,
-                        "_held_objs": held,
-                    }
-                )
+        for played in play_subsets:
+            played_ids = {id(c) for c in played}
+            held = [c for c in hand_cards if id(c) not in played_ids]
+            res = score_play(state, played, held, ctx=ctx)
+            if not res.allowed:
+                continue
+            candidates.append(
+                {
+                    "indices": [c.index for c in played],
+                    "cards": [c.short_label() for c in played],
+                    "hand_type": res.hand_type,
+                    "level": res.hand_level,
+                    "chips": res.chips,
+                    "mult": res.mult,
+                    "exact_score": res.total_score,
+                    "expected_score": res.expected_score,
+                    "lethal": res.total_score >= chips_remaining,
+                    "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
+                    "blue_seal_planet_if_lethal": res.blue_seal_triggers if (res.total_score >= chips_remaining) else 0,
+                    "rng_notes": res.rng_notes,
+                    "_played_objs": played,
+                    "_held_objs": held,
+                }
+            )
 
         candidates.sort(
             key=lambda x: (x["exact_score"], x["end_of_round_gold_dollars"], -len(x["indices"])),
@@ -201,7 +269,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "recommended_joker_names": [state.jokers.cards[i].name for i in opt_perm],
                 }
 
-            hand_opt = suggest_optimal_hand_order(state, top_cand["indices"])
+            hand_opt = suggest_optimal_hand_order(state, top_cand["indices"], ctx=ctx)
             if hand_opt is not None:
                 h_perm, h_res = hand_opt
                 out["hand_reorder_opportunity"] = {
@@ -227,29 +295,9 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
 
     elif state.phase == "SHOP" and state.shop:
         out["shop"] = {
-            "jokers_and_cards": [
-                {
-                    "index": c.index,
-                    "name": c.name,
-                    "key": c.key,
-                    "set": c.set,
-                    "cost": c.cost,
-                    "edition": c.edition,
-                    "rental": c.rental,
-                    "eternal": c.eternal,
-                    "perishable": c.perish_tally,
-                    "effect": c.effect_text,
-                }
-                for c in state.shop.jokers.cards
-            ],
-            "vouchers": [
-                {"index": c.index, "name": c.name, "key": c.key, "cost": c.cost, "effect": c.effect_text}
-                for c in state.shop.vouchers.cards
-            ],
-            "boosters": [
-                {"index": c.index, "name": c.name, "key": c.key, "cost": c.cost, "effect": c.effect_text}
-                for c in state.shop.boosters.cards
-            ],
+            "jokers_and_cards": [_serialize_card_entry(c, include_cost=True) for c in state.shop.jokers.cards],
+            "vouchers": [_serialize_card_entry(c, include_cost=True) for c in state.shop.vouchers.cards],
+            "boosters": [_serialize_card_entry(c, include_cost=True) for c in state.shop.boosters.cards],
         }
         top_hands = sorted(
             (
@@ -261,33 +309,30 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
             reverse=True,
         )
         out["build_hand_levels"] = top_hands[:5]
+        ds = _format_deck_summary(state)
+        if ds:
+            out["deck_summary"] = ds
 
     elif state.phase == "BLIND_SELECT":
         out["blinds_preview"] = state.blinds.choices
         out["blind_on_deck"] = state.blinds.blind_on_deck
+        ds = _format_deck_summary(state)
+        if ds:
+            out["deck_summary"] = ds
 
     elif state.is_pack_phase and state.pack:
         out["pack"] = {
             "choices_remaining": state.pack.choices_remaining,
-            "cards": [
-                {
-                    "index": c.index,
-                    "name": c.name,
-                    "key": c.key,
-                    "set": c.set,
-                    "edition": c.edition,
-                    "seal": c.seal,
-                    "enhancement": c.enhancement,
-                    "effect": c.effect_text,
-                }
-                for c in state.pack.cards
-            ],
+            "cards": [_serialize_card_entry(c, include_cost=False) for c in state.pack.cards],
         }
         if state.hand.cards:
             out["hand_targets"] = [
                 {"index": c.index, "label": c.short_label(), "highlighted": c.highlighted}
                 for c in state.hand.cards
             ]
+        ds = _format_deck_summary(state)
+        if ds:
+            out["deck_summary"] = ds
 
     elif state.phase == "ROUND_EVAL":
         out["note"] = "Blind cleared! Waiting at Round Evaluation screen (`cash_out` enters the Shop)."

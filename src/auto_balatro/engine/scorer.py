@@ -1,13 +1,56 @@
-"""Fast deterministic Balatro scorer & Joker/Card order optimizer."""
+"""Fast deterministic Balatro scorer, Joker/Hand order optimizer & candidate generator."""
 
 from __future__ import annotations
 
+import itertools
 import math
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any
 
 from auto_balatro.engine.hand_eval import DEFAULT_BASE_HANDS, evaluate_poker_hand
 from auto_balatro.models import CardModel, GameStateModel
+
+
+PLANET_KEY_TO_HAND: dict[str, str] = {
+    "c_pluto": "High Card",
+    "c_mercury": "Pair",
+    "c_uranus": "Two Pair",
+    "c_venus": "Three of a Kind",
+    "c_saturn": "Straight",
+    "c_jupiter": "Flush",
+    "c_earth": "Full House",
+    "c_mars": "Four of a Kind",
+    "c_neptune": "Straight Flush",
+    "c_planet_x": "Five of a Kind",
+    "c_ceres": "Flush House",
+    "c_eris": "Flush Five",
+}
+
+ORDER_SENSITIVE_JOKERS: frozenset[str] = frozenset(
+    {
+        "j_blueprint",
+        "j_brainstorm",
+        "j_baseball",
+        "j_steel_joker",
+        "j_duo",
+        "j_trio",
+        "j_family",
+        "j_order",
+        "j_tribe",
+        "j_acrobat",
+        "j_card_sharp",
+        "j_blackboard",
+        "j_stencil",
+        "j_drivers_license",
+        "j_loyalty_card",
+        "j_seeing_double",
+        "j_flower_pot",
+        "j_cavendish",
+        "j_ramen",
+        "j_yorick",
+        "j_caino",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -24,6 +67,27 @@ class ScoreResult:
     rng_notes: list[str] = field(default_factory=list)
     end_of_round_gold_dollars: int = 0
     blue_seal_triggers: int = 0
+
+
+@dataclass(slots=True)
+class ScoringContext:
+    """Pre-resolved invariant context shared across all subset evaluations in a turn."""
+
+    jokers: list[CardModel]
+    resolved_jokers: list[CardModel | None]
+    four_fingers: bool
+    shortcut: bool
+    smeared: bool
+    splash: bool
+    pareidolia: bool
+    blind_key: str
+    prob_norm: float
+    mime_count: int
+    baseball_count: int
+    has_observatory: bool
+    steel_deck_count: int
+    stone_deck_count: int
+    stencil_xmult: float
 
 
 def _resolve_joker_target(jokers: list[CardModel], idx: int, depth: int = 0) -> CardModel | None:
@@ -53,41 +117,83 @@ def _extra_num(card: CardModel, subkey: str | None = None, default: float = 0.0)
     return default
 
 
+def _deck_enhancement_count(state: GameStateModel, enh_key: str) -> int:
+    if state.full_deck_summary is not None:
+        return int(state.full_deck_summary.enhancement_counts.get(enh_key, 0))
+    # Fallback when full_deck_summary isn't provided (e.g. unit test fixtures)
+    return sum(
+        1 for c in (*state.hand.cards, *state.deck_remaining.cards) if c.enhancement == enh_key
+    )
+
+
+def build_scoring_context(
+    state: GameStateModel,
+    jokers_override: list[CardModel] | None = None,
+) -> ScoringContext:
+    jokers = jokers_override if jokers_override is not None else state.jokers.cards
+    resolved_jokers = [_resolve_joker_target(jokers, i) for i in range(len(jokers))]
+    active_keys = {rj.key for rj in resolved_jokers if rj is not None}
+
+    blind = state.blinds.active
+    blind_key = blind.key if (blind and not blind.disabled) else ""
+
+    joker_limit = max(state.jokers.limit, len(jokers))
+    stencil_copies = sum(1 for j in jokers if j.key == "j_stencil")
+    stencil_xmult = float(max(1, joker_limit - len(jokers) + stencil_copies))
+
+    return ScoringContext(
+        jokers=jokers,
+        resolved_jokers=resolved_jokers,
+        four_fingers="j_four_fingers" in active_keys,
+        shortcut="j_shortcut" in active_keys,
+        smeared="j_smeared" in active_keys,
+        splash="j_splash" in active_keys,
+        pareidolia="j_pareidolia" in active_keys,
+        blind_key=blind_key,
+        prob_norm=max(1.0, float(state.run.probabilities_normal or 1.0)),
+        mime_count=sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_mime"),
+        baseball_count=sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_baseball"),
+        has_observatory="v_observatory" in state.run.used_vouchers,
+        steel_deck_count=_deck_enhancement_count(state, "m_steel"),
+        stone_deck_count=_deck_enhancement_count(state, "m_stone"),
+        stencil_xmult=stencil_xmult,
+    )
+
+
 def score_play(
     state: GameStateModel,
     played_cards: list[CardModel],
     held_cards: list[CardModel],
     jokers_override: list[CardModel] | None = None,
+    *,
+    ctx: ScoringContext | None = None,
 ) -> ScoreResult:
-    """ deterministically score `played_cards` (in left-to-right order) with `held_cards` remaining in hand."""
+    """Deterministically score `played_cards` (left-to-right) with `held_cards` remaining in hand."""
     if not played_cards:
         return ScoreResult(allowed=False, disallow_reason="No cards selected")
 
-    jokers = jokers_override if jokers_override is not None else state.jokers.cards
-    resolved_jokers = [_resolve_joker_target(jokers, i) for i in range(len(jokers))]
-    active_keys = {rj.key for rj in resolved_jokers if rj is not None}
+    if ctx is None or jokers_override is not None:
+        ctx = build_scoring_context(state, jokers_override=jokers_override)
 
-    four_fingers = "j_four_fingers" in active_keys
-    shortcut = "j_shortcut" in active_keys
-    smeared = "j_smeared" in active_keys
-    splash = "j_splash" in active_keys
-    pareidolia = "j_pareidolia" in active_keys
+    jokers = ctx.jokers
+    resolved_jokers = ctx.resolved_jokers
+    smeared = ctx.smeared
+    pareidolia = ctx.pareidolia
+    blind_key = ctx.blind_key
+    prob_norm = ctx.prob_norm
 
     ev_hand = evaluate_poker_hand(
         played_cards,
-        four_fingers=four_fingers,
-        shortcut=shortcut,
+        four_fingers=ctx.four_fingers,
+        shortcut=ctx.shortcut,
         smeared=smeared,
-        splash=splash,
+        splash=ctx.splash,
     )
     hand_type = ev_hand.hand_type
     scoring_cards = ev_hand.scoring_cards
     contained = ev_hand.contained_hands
 
-    # Check Boss Blind restrictions (when active and not disabled by Chicot/Luchador)
-    blind = state.blinds.active
-    blind_key = blind.key if (blind and not blind.disabled) else ""
-
+    # Boss Blind play-legality gates
     if blind_key == "bl_psychic" and len(played_cards) < 5:
         return ScoreResult(
             allowed=False,
@@ -131,19 +237,16 @@ def score_play(
 
     ev_mult = mult
     rng_notes: list[str] = []
-    prob_norm = max(1.0, float(state.run.probabilities_normal or 1.0))
 
     if any(c.hidden for c in played_cards):
         rng_notes.append("Includes face-down card(s); hidden cards are conservatively treated as 0 bonus")
 
-    # Pre-find first scoring face card for Photograph
     first_face_card_id: int | None = None
     for sc in scoring_cards:
         if sc.is_face(pareidolia):
             first_face_card_id = id(sc)
             break
 
-    # Pre-find lowest rank non-stone held card for Raised Fist (Balatro picks rightmost lowest if tied, triggers on it)
     non_stone_held = [hc for hc in held_cards if not hc.is_stone and not hc.hidden and hc.effective_rank_id() >= 2]
     raised_fist_card_id: int | None = None
     if non_stone_held:
@@ -160,29 +263,26 @@ def score_play(
         if sc.debuff or sc.hidden:
             continue
 
-        retriggers = 1
-        if sc.seal == "Red":
-            retriggers += 1
+        retriggers = 1 + (1 if sc.seal == "Red" else 0)
+        rank_id = sc.effective_rank_id()
+        is_face = sc.is_face(pareidolia)
 
         for rj in resolved_jokers:
             if rj is None:
                 continue
-            if rj.key == "j_hanging_chad" and sc_idx == 0:
+            jk = rj.key
+            if jk == "j_hanging_chad" and sc_idx == 0:
                 retriggers += int(_extra_num(rj, default=2))
-            elif rj.key == "j_sock_and_buskin" and sc.is_face(pareidolia):
+            elif jk == "j_sock_and_buskin" and is_face:
                 retriggers += 1
-            elif rj.key == "j_hack" and sc.effective_rank_id() in (2, 3, 4, 5):
+            elif jk == "j_hack" and rank_id in (2, 3, 4, 5):
                 retriggers += 1
-            elif rj.key == "j_dusk" and state.current_round.hands_left == 1:
+            elif jk == "j_dusk" and state.current_round.hands_left == 1:
                 retriggers += 1
-            elif rj.key == "j_seltzer":
+            elif jk == "j_seltzer":
                 retriggers += 1
-
-        rank_id = sc.effective_rank_id()
-        is_face = sc.is_face(pareidolia)
 
         for _ in range(retriggers):
-            # 1a. Card base & enhancement chips
             card_chips = float(sc.effective_nominal())
             if sc.is_stone:
                 card_chips += float(sc.ability.get("bonus") or 50)
@@ -193,7 +293,6 @@ def score_play(
                 card_chips += 50.0
             chips += card_chips
 
-            # 1b. Card enhancement & edition mult
             if sc.enhancement == "m_mult":
                 m_add = float(sc.ability.get("mult") or 4.0)
                 mult += m_add
@@ -203,7 +302,7 @@ def score_play(
                 ev_mult += 20.0 * p
                 if p >= 1.0:
                     mult += 20.0
-                elif "Lucky card (+20 Mult @ " not in "".join(rng_notes):
+                elif not any(n.startswith("Lucky card") for n in rng_notes):
                     rng_notes.append(f"Lucky card (+20 Mult @ {int(p * 100)}%)")
             elif sc.enhancement == "m_glass":
                 mult *= 2.0
@@ -216,7 +315,6 @@ def score_play(
                 mult *= 1.5
                 ev_mult *= 1.5
 
-            # 1c. Per-card Jokers (left-to-right)
             for rj in resolved_jokers:
                 if rj is None:
                     continue
@@ -251,7 +349,7 @@ def score_play(
                         ev_mult *= xm
                     else:
                         ev_mult *= (1.0 - p) + p * xm
-                        if "Bloodstone" not in "".join(rng_notes):
+                        if not any(n.startswith("Bloodstone") for n in rng_notes):
                             rng_notes.append(f"Bloodstone (×{xm} @ {int(p * 100)}%)")
                 elif jk == "j_fibonacci" and rank_id in (14, 2, 3, 5, 8):
                     v = _extra_num(rj, default=8.0)
@@ -302,9 +400,8 @@ def score_play(
                         ev_mult *= xm
 
     # =========================================================================
-    # PHASE 2: Held-in-Hand Cards (left-to-right!)
+    # PHASE 2: Held-in-Hand Cards (left-to-right)
     # =========================================================================
-    mime_count = sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_mime")
     end_gold_dollars = 0
     blue_seals = 0
 
@@ -314,7 +411,7 @@ def score_play(
         if hc.debuff or hc.hidden:
             continue
 
-        h_retriggers = 1 + (1 if hc.seal == "Red" else 0) + mime_count
+        h_retriggers = 1 + (1 if hc.seal == "Red" else 0) + ctx.mime_count
         if hc.enhancement == "m_gold":
             end_gold_dollars += 3 * h_retriggers
 
@@ -343,7 +440,6 @@ def score_play(
     # =========================================================================
     # PHASE 3: Main Joker Row (left-to-right) + Editions + Baseball Card
     # =========================================================================
-    baseball_count = sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_baseball")
     all_held_black = bool(held_cards) and all(
         (hc.matches_suit("S", smeared) or hc.matches_suit("C", smeared))
         for hc in held_cards
@@ -362,19 +458,18 @@ def score_play(
             jk = rj.key
             ab = rj.ability
 
-            # Standard flat / scaling Joker effects
             if jk == "j_joker":
                 m = float(ab.get("mult") or 4.0)
                 mult += m
                 ev_mult += m
             elif jk in ("j_jolly", "j_zany", "j_mad", "j_crazy", "j_droll"):
-                req_type = str(ab.get("type") or _joker_hand_type(jk))
+                req_type = _joker_hand_type(jk) or str(ab.get("type") or "")
                 if req_type in contained:
                     tm = float(ab.get("t_mult") or 8.0)
                     mult += tm
                     ev_mult += tm
             elif jk in ("j_sly", "j_wily", "j_clever", "j_devious", "j_crafty"):
-                req_type = str(ab.get("type") or _joker_hand_type(jk))
+                req_type = _joker_hand_type(jk) or str(ab.get("type") or "")
                 if req_type in contained:
                     chips += float(ab.get("t_chips") or 50.0)
             elif jk == "j_half" and len(played_cards) <= int(_extra_num(rj, "size", 3)):
@@ -382,9 +477,23 @@ def score_play(
                 mult += hm
                 ev_mult += hm
             elif jk == "j_stencil":
-                xm = float(ab.get("x_mult") or max(1, state.jokers.limit - len(jokers) + 1))
+                xm = ctx.stencil_xmult
                 mult *= xm
                 ev_mult *= xm
+            elif jk == "j_steel_joker":
+                tally = ab.get("steel_tally")
+                steel_n = int(tally) if isinstance(tally, (int, float)) else ctx.steel_deck_count
+                if steel_n > 0:
+                    xm = 1.0 + _extra_num(rj, default=0.2) * steel_n
+                    mult *= xm
+                    ev_mult *= xm
+            elif jk == "j_stone":
+                tally = ab.get("stone_tally")
+                stone_n = int(tally) if isinstance(tally, (int, float)) else ctx.stone_deck_count
+                if stone_n > 0:
+                    chips += _extra_num(rj, default=25.0) * stone_n
+            elif jk == "j_stuntman":
+                chips += _extra_num(rj, "chip_mod", _extra_num(rj, "chips", 250.0))
             elif jk == "j_banner":
                 chips += float(state.current_round.discards_left) * _extra_num(rj, default=30.0)
             elif jk == "j_mystic_summit" and state.current_round.discards_left == 0:
@@ -399,7 +508,7 @@ def score_play(
                 sn = float((h_stats.played if h_stats else 0) + 1)
                 mult += sn
                 ev_mult += sn
-            elif jk == "j_BULL" or jk == "j_bull":
+            elif jk in ("j_bull", "j_BULL"):
                 chips += max(0.0, float(state.run.dollars)) * _extra_num(rj, default=2.0)
             elif jk == "j_bootstraps":
                 tiers = max(0, state.run.dollars // int(_extra_num(rj, "dollars", 5) or 5))
@@ -467,14 +576,11 @@ def score_play(
                     mult *= xm
                     ev_mult *= xm
             else:
-                # Generic dynamic reader for scaling Jokers (Green Joker, Ride the Bus, Red Card,
-                # Spare Trousers, Flash Card, Popcorn, Gros Michel, Cavendish, Ramen, Hologram,
-                # Constellation, Vampire, Obelisk, Campfire, Throwback, Wee, Runner, Square, Castle, Ice Cream, etc.)
                 chips += _extract_generic_chips(rj)
                 g_mult = _extract_generic_add_mult(rj)
                 mult += g_mult
                 ev_mult += g_mult
-                g_xmult = _extract_generic_x_mult(rj)
+                g_xmult = _extract_generic_x_mult(rj, ctx)
                 if g_xmult > 1.0:
                     mult *= g_xmult
                     ev_mult *= g_xmult
@@ -483,13 +589,13 @@ def score_play(
             if raw_j.edition == "polychrome":
                 mult *= 1.5
                 ev_mult *= 1.5
-            if baseball_count > 0 and raw_j.rarity == 2:
-                for _ in range(baseball_count):
+            if ctx.baseball_count > 0 and raw_j.rarity == 2:
+                for _ in range(ctx.baseball_count):
                     mult *= 1.5
                     ev_mult *= 1.5
 
-    # Observatory Voucher (Planet cards in consumable slot give ×1.5 for their hand, locale-independent)
-    if "v_observatory" in state.run.used_vouchers:
+    # Observatory Voucher (locale-independent via Planet center key)
+    if ctx.has_observatory:
         for cons in state.consumables.cards:
             if cons.set == "Planet" and (
                 PLANET_KEY_TO_HAND.get(cons.key) == hand_type or (hand_type in cons.effect_text)
@@ -524,22 +630,6 @@ def score_play(
     )
 
 
-PLANET_KEY_TO_HAND: dict[str, str] = {
-    "c_pluto": "High Card",
-    "c_mercury": "Pair",
-    "c_uranus": "Two Pair",
-    "c_venus": "Three of a Kind",
-    "c_saturn": "Straight",
-    "c_jupiter": "Flush",
-    "c_earth": "Full House",
-    "c_mars": "Four of a Kind",
-    "c_neptune": "Straight Flush",
-    "c_planet_x": "Five of a Kind",
-    "c_ceres": "Flush House",
-    "c_eris": "Flush Five",
-}
-
-
 def _joker_hand_type(jk: str) -> str:
     mapping = {
         "j_jolly": "Pair",
@@ -564,10 +654,18 @@ def _joker_hand_type(jk: str) -> str:
 def _extract_generic_chips(rj: CardModel) -> float:
     ab = rj.ability
     ex = ab.get("extra")
-    if isinstance(ex, dict) and isinstance(ex.get("chips"), (int, float)):
-        # Runner, Square, Wee, Castle, Ice Cream
-        if rj.key in ("j_runner", "j_square", "j_wee", "j_castle", "j_ice_cream", "j_stuntman"):
+    if isinstance(ex, dict):
+        if isinstance(ex.get("chips"), (int, float)) and rj.key in (
+            "j_runner",
+            "j_square",
+            "j_wee",
+            "j_castle",
+            "j_ice_cream",
+            "j_stuntman",
+        ):
             return float(ex["chips"])
+        if isinstance(ex.get("chip_mod"), (int, float)) and rj.key == "j_stuntman":
+            return float(ex["chip_mod"])
     if isinstance(ab.get("t_chips"), (int, float)) and ab["t_chips"] > 0:
         return float(ab["t_chips"])
     return 0.0
@@ -584,8 +682,12 @@ def _extract_generic_add_mult(rj: CardModel) -> float:
     return 0.0
 
 
-def _extract_generic_x_mult(rj: CardModel) -> float:
+def _extract_generic_x_mult(rj: CardModel, ctx: ScoringContext | None = None) -> float:
     ab = rj.ability
+    if rj.key == "j_steel_joker":
+        tally = ab.get("steel_tally")
+        steel_n = int(tally) if isinstance(tally, (int, float)) else (ctx.steel_deck_count if ctx else 0)
+        return 1.0 + _extra_num(rj, default=0.2) * steel_n if steel_n > 0 else 1.0
     for k in ("x_mult", "caino_xmult"):
         v = ab.get(k)
         if isinstance(v, (int, float)) and v > 1.0:
@@ -597,6 +699,114 @@ def _extract_generic_x_mult(rj: CardModel) -> float:
             if isinstance(v, (int, float)) and v > 1.0 and rj.key in ("j_cavendish", "j_ramen", "j_yorick"):
                 return float(v)
     return 1.0
+
+
+def generate_candidate_plays(
+    hand_cards: list[CardModel],
+    max_play: int,
+    forced_cards: list[CardModel],
+    *,
+    four_fingers: bool = False,
+    smeared: bool = False,
+) -> list[list[CardModel]]:
+    """Generate legal card subsets without ever blindly truncating 12-card hands.
+
+    - <= 12 free cards: 100% exact exhaustive enumeration (<= 1,585 subsets, < 15ms with ScoringContext).
+    - > 12 free cards (e.g. Serpent / Cryptid mega-hands): exact 1..3 card plays + structure-aware
+      4..5 card Flush / Straight / Multi-of-a-kind / Full House / Enhanced candidates.
+    """
+    forced_ids = {id(c) for c in forced_cards}
+    free_cards = [c for c in hand_cards if id(c) not in forced_ids]
+    min_free = max(0, 1 - len(forced_cards))
+    max_free = max(0, max_play - len(forced_cards))
+
+    if len(free_cards) <= 12:
+        out: list[list[CardModel]] = []
+        for r in range(min_free, min(max_free, len(free_cards)) + 1):
+            for combo in itertools.combinations(free_cards, r):
+                out.append(sorted(forced_cards + list(combo), key=lambda c: c.index))
+        return out
+
+    # Ultra-large hand (> 12 free cards): exact 1..3 + structure-aware 4..5 candidates
+    seen: set[tuple[int, ...]] = set()
+    candidates: list[list[CardModel]] = []
+
+    def _add(cards: list[CardModel]) -> None:
+        if not (1 <= len(cards) <= max_play):
+            return
+        ordered = sorted(cards, key=lambda c: c.index)
+        sig = tuple(c.index for c in ordered)
+        if sig not in seen:
+            seen.add(sig)
+            candidates.append(ordered)
+
+    # 1. All 1..3 free card combinations (exact for High Card / Pair / Two Pair / Trips + Steel/Baron holds)
+    for r in range(min_free, min(3, max_free, len(free_cards)) + 1):
+        for combo in itertools.combinations(free_cards, r):
+            _add(forced_cards + list(combo))
+
+    if max_free < 4:
+        return candidates
+
+    def _card_play_priority(c: CardModel) -> tuple[int, int, int]:
+        enh_bonus = 3 if c.enhancement in ("m_glass", "m_mult", "m_bonus") else (1 if c.is_stone else 0)
+        ed_bonus = 3 if c.edition in ("polychrome", "holo") else (1 if c.edition == "foil" else 0)
+        seal_bonus = 2 if c.seal == "Red" else 0
+        # Penalize playing Steel/Gold/Blue Seal cards slightly when picking top 4-5 card play buckets
+        hold_penalty = -2 if (c.enhancement in ("m_steel", "m_gold") or c.seal == "Blue") else 0
+        return (enh_bonus + ed_bonus + seal_bonus + hold_penalty, c.effective_rank_id(), -c.index)
+
+    # 2. Per-suit Flush candidates (top 7 cards of each suit -> all 4..5 combos)
+    suits = ["H", "S"] if smeared else ["H", "D", "C", "S"]
+    for s in suits:
+        suited = sorted(
+            (c for c in free_cards if c.matches_suit(s, smeared=smeared)),
+            key=_card_play_priority,
+            reverse=True,
+        )[:7]
+        min_need = max(4 if four_fingers else 5, len(forced_cards) + 4) - len(forced_cards)
+        for r in range(max(4, min_need), min(max_free, len(suited)) + 1):
+            for combo in itertools.combinations(suited, r):
+                _add(forced_cards + list(combo))
+
+    # 3. Rank groups (4oaK, 5oaK, Full House, Flush House, Flush Five)
+    by_rank: dict[int, list[CardModel]] = defaultdict(list)
+    for c in free_cards:
+        rid = c.effective_rank_id()
+        if rid >= 2:
+            by_rank[rid].append(c)
+    for g in by_rank.values():
+        g.sort(key=_card_play_priority, reverse=True)
+
+    multi_ranks = [g for g in by_rank.values() if len(g) >= 2]
+    for g in multi_ranks:
+        if len(g) >= 4 and max_free >= 4:
+            _add(forced_cards + g[:4])
+        if len(g) >= 5 and max_free >= 5:
+            _add(forced_cards + g[:5])
+    # Full House / Two Pair + 1 combinations from top rank groups
+    trips_groups = [g for g in multi_ranks if len(g) >= 3]
+    for tg in trips_groups[:6]:
+        for pg in multi_ranks[:8]:
+            if tg[0].effective_rank_id() != pg[0].effective_rank_id() and max_free >= 5:
+                _add(forced_cards + tg[:3] + pg[:2])
+
+    # 4. Straight / Straight Flush windows (best card per rank)
+    rank_best: dict[int, CardModel] = {r: g[0] for r, g in by_rank.items()}
+    if 14 in rank_best:
+        rank_best[1] = rank_best[14]
+    for low in range(1, 11):
+        win = [rank_best[r] for r in range(low, low + 5) if r in rank_best]
+        if len(win) == 5 and max_free >= 5:
+            _add(forced_cards + win)
+
+    # 5. Top-10 overall high-priority cards (catches Stone + Pair / Glass + Red Seal hybrids)
+    top_pool = sorted(free_cards, key=_card_play_priority, reverse=True)[:10]
+    for r in range(4, min(max_free, len(top_pool)) + 1):
+        for combo in itertools.combinations(top_pool, r):
+            _add(forced_cards + list(combo))
+
+    return candidates
 
 
 def suggest_optimal_joker_order(
@@ -611,33 +821,16 @@ def suggest_optimal_joker_order(
     if n <= 1 or n > 6:
         return None
 
-    import itertools
-
-    current_res = score_play(state, played_cards, held_cards, jokers)
+    base_ctx = build_scoring_context(state, jokers_override=jokers)
+    current_res = score_play(state, played_cards, held_cards, ctx=base_ctx)
     best_score = current_res.total_score
     best_perm: tuple[int, ...] | None = None
     best_res = current_res
 
     has_order_sensitive = any(
         j.edition in ("polychrome", "holo")
-        or j.key in ("j_blueprint", "j_brainstorm", "j_baseball")
-        or _extract_generic_x_mult(j) > 1.0
-        or j.key
-        in (
-            "j_duo",
-            "j_trio",
-            "j_family",
-            "j_order",
-            "j_tribe",
-            "j_acrobat",
-            "j_card_sharp",
-            "j_blackboard",
-            "j_stencil",
-            "j_drivers_license",
-            "j_loyalty_card",
-            "j_seeing_double",
-            "j_flower_pot",
-        )
+        or j.key in ORDER_SENSITIVE_JOKERS
+        or _extract_generic_x_mult(j, base_ctx) > 1.0
         for j in jokers
     )
     if not has_order_sensitive:
@@ -645,7 +838,7 @@ def suggest_optimal_joker_order(
 
     for perm in itertools.permutations(range(n)):
         cand_jokers = [jokers[i] for i in perm]
-        res = score_play(state, played_cards, held_cards, cand_jokers)
+        res = score_play(state, played_cards, held_cards, jokers_override=cand_jokers)
         if res.total_score > best_score:
             best_score = res.total_score
             best_perm = perm
@@ -659,18 +852,22 @@ def suggest_optimal_joker_order(
 def suggest_optimal_hand_order(
     state: GameStateModel,
     played_indices: list[int],
+    *,
+    ctx: ScoringContext | None = None,
 ) -> tuple[list[int], ScoreResult] | None:
     """Check if rearranging `G.hand` (+Mult left of XMult in both played & held cards) yields higher score."""
     hand = state.hand.cards
     if len(hand) <= 1:
         return None
 
+    if ctx is None:
+        ctx = build_scoring_context(state)
+
     played_set = set(played_indices)
     cur_played = [c for c in hand if c.index in played_set]
     cur_held = [c for c in hand if c.index not in played_set]
-    cur_res = score_play(state, cur_played, cur_held)
+    cur_res = score_play(state, cur_played, cur_held, ctx=ctx)
 
-    # Order played: +Mult (Empress / Holo) -> neutral -> XMult (Glass / Polychrome)
     opt_played = sorted(
         cur_played,
         key=lambda c: (
@@ -680,17 +877,15 @@ def suggest_optimal_hand_order(
             c.index,
         ),
     )
-    # Order held: +Mult (Queens / non-Steel / non-King) LEFT of XMult (Steel / Baron Kings)
     opt_held = sorted(
         cur_held,
         key=lambda c: (1 if (c.enhancement == "m_steel" or c.effective_rank_id() == 13) else 0, c.index),
     )
 
-    opt_res = score_play(state, opt_played, opt_held)
+    opt_res = score_play(state, opt_played, opt_held, ctx=ctx)
     if opt_res.total_score <= cur_res.total_score:
         return None
 
-    # Build full 0-based `G.hand` permutation placing opt_played followed by opt_held
     new_hand_order = [c.index for c in opt_played] + [c.index for c in opt_held]
     if new_hand_order == [c.index for c in hand]:
         return None

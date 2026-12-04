@@ -12,7 +12,7 @@ When the user asks for advice, math, or help playing Balatro:
 2. **Advisor-First Default**:
    - Summarize the best play, lethal status, left-to-right Joker/hand reorder gains, Gold Card / Blue Seal / Purple Seal value lines, and `$5`–`$25` interest thresholds concisely.
    - Call `balatro_highlight_suggestion` to pop up recommended cards directly in the live Balatro window without ending the player's turn.
-   - Only call `balatro_execute_action` when the user **explicitly** asks you to execute an action (`play`, `discard`, `rearrange`, `buy`, `sell`, `reroll`, `select_blind`, `skip_blind`, `cash_out`, `next_round`, `use_consumable`, `pack_action`, `start_run`).
+   - Only call `balatro_execute_action` when the user **explicitly** asks you to execute an action (`play`, `discard`, `rearrange`, `buy`, `sell`, `reroll`, `select_blind`, `skip_blind`, `continue_endless`, `cash_out`, `next_round`, `use_consumable`, `pack_action`, `start_run`).
 3. **Connection Recovery**: If `balatro_get_advice_context` returns `"connected": false`, run `uv run auto-balatro launch --background` to start Balatro with the Lovely bridge and retry.
 
 ---
