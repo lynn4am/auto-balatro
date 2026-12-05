@@ -3,7 +3,9 @@
 
 local json = require("auto_balatro.json")
 
-local M = {}
+local M = {
+  BRIDGE_SCHEMA_VERSION = 3,
+}
 
 local PACK_STATE_NAMES = {
   TAROT_PACK = true,
@@ -393,6 +395,18 @@ local function extract_blinds()
   return out
 end
 
+function M.is_base_queue_idle()
+  if not G or not G.E_MANAGER or not G.E_MANAGER.queues or not G.E_MANAGER.queues.base then
+    return true
+  end
+  for _, ev in ipairs(G.E_MANAGER.queues.base) do
+    if ev and ev.blocking ~= false and not ev.complete then
+      return false
+    end
+  end
+  return true
+end
+
 function M.is_ready_for_input()
   if not G then
     return false
@@ -430,6 +444,7 @@ function M.get_gamestate(opts)
   local phase_name = M.get_state_name(G.STATE)
   local win_screen_active = (G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil and G.STATE == G.STATES.ROUND_EVAL) or false
   local res = {
+    bridge_schema_version = M.BRIDGE_SCHEMA_VERSION,
     phase = phase_name,
     stage = (G.STAGE == G.STAGES.RUN and "RUN") or (G.STAGE == G.STAGES.MAIN_MENU and "MAIN_MENU") or "OTHER",
     is_pack_phase = M.is_pack_state(G.STATE),

@@ -32,8 +32,23 @@ local function ok_deferred(check_fn, timeout_sec)
   }
 end
 
--- Helper: highlight specific 0-based indices in G.hand safely (respecting Cerulean Bell forced_selection)
-local function apply_hand_highlight(indices, clear_first)
+local function area_contains(area, card)
+  if not area or type(area.cards) ~= "table" or not card then
+    return false
+  end
+  for _, c in ipairs(area.cards) do
+    if c == card then
+      return true
+    end
+  end
+  return false
+end
+
+-- Helper: highlight specific 0-based indices in G.hand safely (respecting Cerulean Bell forced_selection).
+-- If `preserve_order == true` and `indices` is non-ascending (e.g. [3, 2] for Hanging Chad or [7, 1] for Death),
+-- locally swaps those target cards within their occupied G.hand slots and refreshes monotonic T.x so vanilla
+-- Balatro's left-to-right T.x sort matches the exact order requested by the caller!
+local function apply_hand_highlight(indices, clear_first, preserve_order)
   if not G or not G.hand or type(G.hand.cards) ~= "table" then
     return false, "Hand is not available right now"
   end
@@ -54,6 +69,36 @@ local function apply_hand_highlight(indices, clear_first)
 
   if #indices > limit then
     return false, string.format("Cannot highlight %d cards (limit is %d)", #indices, limit)
+  end
+
+  if preserve_order and #indices >= 2 then
+    local is_ascending = true
+    for i = 1, #indices - 1 do
+      if indices[i] > indices[i + 1] then
+        is_ascending = false
+        break
+      end
+    end
+    if not is_ascending then
+      local ordered_objs = {}
+      local sorted_slots = {}
+      for i, idx0 in ipairs(indices) do
+        ordered_objs[i] = G.hand.cards[idx0 + 1]
+        sorted_slots[i] = idx0
+      end
+      table.sort(sorted_slots)
+      for i, slot0 in ipairs(sorted_slots) do
+        G.hand.cards[slot0 + 1] = ordered_objs[i]
+      end
+      for i = 1, #G.hand.cards do
+        if G.hand.cards[i].T then
+          G.hand.cards[i].T.x = (G.hand.T and G.hand.T.x or 0) + (i - 1) * 1.1
+        end
+      end
+      G.hand:set_ranks()
+      G.hand:align_cards()
+      indices = sorted_slots
+    end
   end
 
   if clear_first ~= false then
@@ -85,6 +130,9 @@ local function apply_hand_highlight(indices, clear_first)
   end
 
   if G.STATE == G.STATES.SELECTING_HAND then
+    table.sort(G.hand.highlighted, function(a, b)
+      return (a.T and a.T.x or 0) < (b.T and b.T.x or 0)
+    end)
     G.hand:parse_highlighted()
   end
 
@@ -103,7 +151,8 @@ ENDPOINTS.health = function(_params)
     result = {
       status = "ok",
       mod = "auto-balatro-bridge",
-      version = "0.1.0",
+      version = "0.2.0",
+      bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
       phase = state_mod.get_state_name(G and G.STATE),
       ready_for_input = state_mod.is_ready_for_input(),
     },
@@ -241,7 +290,7 @@ ENDPOINTS.play = function(params)
     if #params.cards == 0 then
       return err_resp("BAD_REQUEST", "Must specify at least 1 card to play")
     end
-    local ok, msg = apply_hand_highlight(params.cards, true)
+    local ok, msg = apply_hand_highlight(params.cards, true, true)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
     end
@@ -437,15 +486,13 @@ ENDPOINTS.reroll = function(params)
   if (G.GAME.dollars - cost) < max_debt then
     return err_resp("NOT_ALLOWED", string.format("Insufficient funds to reroll (cost $%d, have $%d)", cost, G.GAME.dollars))
   end
-  local prev_dollars = G.GAME.dollars or 0
   G.FUNCS.reroll_shop(nil)
   if params.wait == false then
     return ok_immediate({ action_performed = "reroll", settled = false })
   end
   return ok_deferred(function()
     local rerolling = G.CONTROLLER and G.CONTROLLER.locks and G.CONTROLLER.locks.shop_reroll
-    local money_settled = (cost == 0) or ((G.GAME.dollars or 0) < prev_dollars)
-    return (not rerolling) and money_settled and state_mod.is_ready_for_input() and G.STATE == G.STATES.SHOP
+    return (not rerolling) and state_mod.is_base_queue_idle() and state_mod.is_ready_for_input() and G.STATE == G.STATES.SHOP
   end, 6.0)
 end
 
@@ -482,9 +529,6 @@ ENDPOINTS.buy = function(params)
     return err_resp("NOT_ALLOWED", string.format("Not enough money ($%d < $%d)", G.GAME.dollars, card.cost or 0))
   end
 
-  local prev_count = #area.cards
-  local prev_dollars = G.GAME.dollars or 0
-  local expected_cost = card.cost or 0
   if area_name == "vouchers" or area_name == "boosters" then
     local mock_btn = { config = { ref_table = card, id = "buy_and_use" } }
     if card.children and card.children.buy_button and card.children.buy_button.definition then
@@ -505,14 +549,14 @@ ENDPOINTS.buy = function(params)
   end
 
   return ok_deferred(function()
-    if not state_mod.is_ready_for_input() then
+    if not state_mod.is_ready_for_input() or not state_mod.is_base_queue_idle() then
       return false
     end
-    local money_settled = (expected_cost <= 0) or ((G.GAME.dollars or 0) < prev_dollars)
     if area_name == "boosters" then
-      return money_settled and state_mod.is_pack_state(G.STATE) and G.pack_cards and #G.pack_cards.cards > 0
+      return state_mod.is_pack_state(G.STATE) and G.pack_cards and #G.pack_cards.cards > 0
     end
-    return money_settled and G.STATE == G.STATES.SHOP and (#area.cards < prev_count)
+    local gone = (card.REMOVED == true) or (not area_contains(area, card))
+    return gone and G.STATE == G.STATES.SHOP
   end, 8.0)
 end
 
@@ -532,21 +576,18 @@ ENDPOINTS.sell = function(params)
   if card.ability and card.ability.eternal then
     return err_resp("NOT_ALLOWED", "Cannot sell an Eternal card")
   end
-  local prev_count = #area.cards
-  local prev_dollars = G.GAME.dollars or 0
-  local expected_gain = card.sell_cost or 0
   G.FUNCS.sell_card({ config = { ref_table = card } })
 
   if params.wait == false then
     return ok_immediate({ action_performed = "sell", settled = false })
   end
   return ok_deferred(function()
-    local money_settled = (expected_gain <= 0) or ((G.GAME.dollars or 0) > prev_dollars)
-    return money_settled and state_mod.is_ready_for_input() and #area.cards < prev_count
+    local gone = (card.REMOVED == true) or (not area_contains(area, card))
+    return gone and state_mod.is_base_queue_idle() and state_mod.is_ready_for_input()
   end, 5.0)
 end
 
--- Use a held consumable (`index`: 0-based, optional `hand_cards`: 0-based indices for Tarots/Spectrals that target hand cards)
+-- Use a held consumable (`index`: 0-based, optional `hand_cards`: 0-based indices; preserves left-to-right order for Death)
 ENDPOINTS.use_consumable = function(params)
   params = params or {}
   local idx0 = params.index
@@ -554,7 +595,7 @@ ENDPOINTS.use_consumable = function(params)
     return err_resp("BAD_REQUEST", "Invalid consumable `index`")
   end
   if type(params.hand_cards) == "table" then
-    local ok, msg = apply_hand_highlight(params.hand_cards, true)
+    local ok, msg = apply_hand_highlight(params.hand_cards, true, true)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
     end
@@ -563,13 +604,13 @@ ENDPOINTS.use_consumable = function(params)
   if not card:can_use_consumeable() then
     return err_resp("NOT_ALLOWED", "Consumable cannot be used right now (check target card selection requirements)")
   end
-  local prev_count = #G.consumeables.cards
   G.FUNCS.use_card({ config = { ref_table = card } }, true, true)
   if params.wait == false then
     return ok_immediate({ action_performed = "use_consumable", settled = false })
   end
   return ok_deferred(function()
-    return state_mod.is_ready_for_input() and #G.consumeables.cards < prev_count
+    local consumed = (card.REMOVED == true) or (not area_contains(G.consumeables, card))
+    return consumed and state_mod.is_base_queue_idle() and state_mod.is_ready_for_input()
   end, 8.0)
 end
 
@@ -582,7 +623,7 @@ ENDPOINTS.pack_action = function(params)
   if params.skip == true then
     G.FUNCS.skip_booster({})
     return ok_deferred(function()
-      return state_mod.is_ready_for_input() and not state_mod.is_pack_state(G.STATE)
+      return state_mod.is_base_queue_idle() and state_mod.is_ready_for_input() and not state_mod.is_pack_state(G.STATE)
     end, 8.0)
   end
 
@@ -591,7 +632,7 @@ ENDPOINTS.pack_action = function(params)
     return err_resp("BAD_REQUEST", "Invalid pack card `index`")
   end
   if type(params.hand_cards) == "table" then
-    local ok, msg = apply_hand_highlight(params.hand_cards, true)
+    local ok, msg = apply_hand_highlight(params.hand_cards, true, true)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
     end
@@ -608,7 +649,7 @@ ENDPOINTS.pack_action = function(params)
   G.FUNCS.use_card({ config = { ref_table = card } })
 
   return ok_deferred(function()
-    if not state_mod.is_ready_for_input() then
+    if not state_mod.is_ready_for_input() or not state_mod.is_base_queue_idle() then
       return false
     end
     return (not state_mod.is_pack_state(G.STATE)) or ((G.GAME.pack_choices or 0) < prev_choices)
