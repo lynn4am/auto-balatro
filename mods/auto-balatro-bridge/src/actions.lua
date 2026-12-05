@@ -72,26 +72,91 @@ local function utf8_truncate(str, max_chars)
   return s
 end
 
--- Active non-blocking native toast reference (dismissed before spawning a replacement so toasts never stack).
-local _active_toast = nil
+-- Active non-blocking native toast state driven by raw wall-clock `dt` in `love.update(dt)`.
+-- Decoupled from `G.E_MANAGER` and `G.TIMERS.TOTAL` so toast lifetime is 100% invariant across
+-- 0.5x / 1x / 2x / 4x `GAMESPEED`, combo `G.ACC`, pause, and `G.E_MANAGER:clear_queue()`.
+local _toast = nil
 
 local function dismiss_active_toast()
-  if _active_toast then
-    local old = _active_toast
-    _active_toast = nil
+  if _toast then
+    local old = _toast.box
+    _toast = nil
     pcall(function()
-      if not old.REMOVED then
+      if old and not old.REMOVED then
         old:remove()
       end
     end)
   end
 end
 
--- Native, non-blocking pixel floating banner (`blocking = false` so `is_base_queue_idle()` is NEVER stalled).
--- Automatically selects `G.FONTS[2]` (NotoSansSC-Bold.ttf) whenever text contains non-ASCII UTF-8 bytes
--- so English Balatro clients (`m6x11plus.ttf`) render CJK and suit symbols cleanly with zero tofu boxes.
-local function show_toast(text, colour_key, major, hold)
-  if not G or not G.E_MANAGER or not UIBox or not DynaText or not Event then
+function M.update_toast(dt)
+  if not _toast then
+    return
+  end
+  local t = _toast
+  if (not t.box) or t.box.REMOVED or (G and t.stage ~= G.STAGE) then
+    dismiss_active_toast()
+    return
+  end
+
+  local step = tonumber(dt) or 0.016
+  if step < 0 then
+    step = 0
+  elseif step > 0.25 then
+    -- Clamp lag spikes (e.g. window drag / app switch) so toasts don't vanish abruptly
+    step = 0.25
+  end
+
+  t.elapsed = t.elapsed + step
+  if t.elapsed >= t.hold then
+    if not t.fading then
+      t.fading = true
+      pcall(function()
+        if t.dyna then
+          t.dyna:pop_out(4)
+        end
+      end)
+    end
+    local fade_t = (t.elapsed - t.hold) / t.fade_dur
+    local alpha = math.max(0, 1 - fade_t)
+    t.cover_col[4] = math.min(1, 2 * alpha)
+    t.text_col[4] = alpha
+    if alpha <= 0 then
+      dismiss_active_toast()
+    end
+  end
+end
+
+function M.get_toast_metrics()
+  if not _toast or not _toast.box or _toast.box.REMOVED then
+    return nil
+  end
+  local b = _toast.box
+  local rw = (G and G.ROOM_ATTACH and G.ROOM_ATTACH.T and G.ROOM_ATTACH.T.w) or (G and G.TILE_W) or 20
+  local rh = (G and G.ROOM_ATTACH and G.ROOM_ATTACH.T and G.ROOM_ATTACH.T.h) or (G and G.TILE_H) or 11.5
+  local bx, by, bw, bh = b.T.x or 0, b.T.y or 0, b.T.w or 0, b.T.h or 0
+  return {
+    mode = _toast.mode,
+    x = math.floor(bx * 100 + 0.5) / 100,
+    y = math.floor(by * 100 + 0.5) / 100,
+    w = math.floor(bw * 100 + 0.5) / 100,
+    h = math.floor(bh * 100 + 0.5) / 100,
+    room_w = math.floor(rw * 100 + 0.5) / 100,
+    room_h = math.floor(rh * 100 + 0.5) / 100,
+    elapsed = math.floor(_toast.elapsed * 1000 + 0.5) / 1000,
+    hold = _toast.hold,
+    in_bounds = (bx >= 0 and by >= 0 and (bx + bw) <= rw and (by + bh) <= rh),
+  }
+end
+
+-- Native, non-blocking, viewport-clamped pixel banner (`can_collide = false`, wall-clock timed).
+-- Modes:
+--   - `"stage"` (default for executing actions): fixed safe banner in the clean gap below `G.jokers`,
+--     horizontally centered over the right play stage (clear of left HUD, never flies off with moving/dying cards).
+--   - `"near"` (for static Advisor `highlight` cues): one-shot snapshot position near `anchor` with
+--     automatic top-edge downward flip and full 4-side viewport clamping, statically mounted on `G.ROOM_ATTACH`.
+local function show_toast(text, colour_key, anchor, hold, mode)
+  if not G or not G.ROOM_ATTACH or not UIBox or not DynaText then
     return
   end
   local clean = utf8_truncate(text, 34)
@@ -100,6 +165,8 @@ local function show_toast(text, colour_key, major, hold)
   end
 
   pcall(function()
+    dismiss_active_toast()
+
     local base_col = G.C.BLUE
     if colour_key == "red" then
       base_col = G.C.RED
@@ -115,7 +182,8 @@ local function show_toast(text, colour_key, major, hold)
 
     local cover_col = copy_table(base_col)
     local text_col = copy_table(G.C.WHITE)
-    local hold_sec = (tonumber(hold) or 1.6) + 0.1 * (G.SPEEDFACTOR or 1)
+    local hold_sec = math.max(0.4, tonumber(hold) or 2.0)
+    local resolved_mode = (mode == "near" and anchor ~= nil) and "near" or "stage"
 
     local picked_font = (G.LANG and G.LANG.font) or nil
     if clean:find("[\128-\255]") ~= nil and G.FONTS then
@@ -126,95 +194,121 @@ local function show_toast(text, colour_key, major, hold)
       end
     end
 
-    local anchor = major or G.ROOM_ATTACH
-    local align_mode = major and "tm" or "tm"
-    local offset = major and { x = 0, y = -0.35 } or { x = 0, y = 0.55 }
-    local state = { AT = nil, dyna = nil, start_time = nil, fade = 1 }
+    local dyna_cfg = {
+      scale = 0.52,
+      string = clean,
+      colours = { text_col },
+      float = true,
+      shadow = true,
+      silent = true,
+      pop_in = 0,
+      pop_in_rate = 8,
+    }
+    if picked_font then
+      dyna_cfg.font = picked_font
+    end
+    local dyna_obj = DynaText(dyna_cfg)
 
-    G.E_MANAGER:add_event(Event({
-      trigger = "after",
-      delay = 0,
-      blockable = false,
-      blocking = false,
-      func = function()
-        pcall(function()
-          dismiss_active_toast()
-          local dyna_cfg = {
-            scale = 0.52,
-            string = clean,
-            colours = { text_col },
-            float = true,
-            shadow = true,
-            silent = true,
-            pop_in = 0,
-            pop_in_rate = 8,
-          }
-          if picked_font then
-            dyna_cfg.font = picked_font
-          end
-          local dyna_obj = DynaText(dyna_cfg)
-          state.AT = UIBox({
-            T = { 0, 0, 0, 0 },
-            definition = {
-              n = G.UIT.ROOT,
-              config = {
-                align = "cm",
-                padding = 0.12,
-                r = 0.12,
-                emboss = 0.05,
-                colour = cover_col,
-              },
-              nodes = {
-                { n = G.UIT.O, config = { draw_layer = 1, object = dyna_obj } },
-              },
-            },
-            config = {
-              align = align_mode,
-              offset = offset,
-              major = anchor,
-            },
-          })
-          state.AT.attention_text = true
-          state.dyna = dyna_obj
-          _active_toast = state.AT
-          dyna_obj:pulse(0.35)
-        end)
-        return true
-      end,
-    }))
+    local box = UIBox({
+      T = { 0, 0, 0, 0 },
+      definition = {
+        n = G.UIT.ROOT,
+        config = {
+          align = "cm",
+          padding = 0.12,
+          r = 0.12,
+          emboss = 0.05,
+          colour = cover_col,
+        },
+        nodes = {
+          { n = G.UIT.O, config = { draw_layer = 1, object = dyna_obj } },
+        },
+      },
+      config = {
+        align = "tli",
+        offset = { x = 0, y = 0 },
+        major = G.ROOM_ATTACH,
+        bond = "Strong",
+        can_collide = false,
+      },
+    })
+    box.attention_text = true
 
-    G.E_MANAGER:add_event(Event({
-      trigger = "after",
-      delay = hold_sec,
-      blockable = false,
-      blocking = false,
-      func = function()
-        if not state.AT or state.AT.REMOVED then
-          return true
-        end
-        if not state.start_time then
-          state.start_time = G.TIMERS.TOTAL
-          pcall(function()
-            if state.dyna then
-              state.dyna:pop_out(4)
-            end
-          end)
+    local bw = (box.T and box.T.w) or 2.5
+    local bh = (box.T and box.T.h) or 0.65
+    local room_w = (G.ROOM_ATTACH.T and G.ROOM_ATTACH.T.w) or G.TILE_W or 20
+    local room_h = (G.ROOM_ATTACH.T and G.ROOM_ATTACH.T.h) or G.TILE_H or 11.5
+
+    local in_run = (G.STAGE == G.STAGES.RUN)
+    local safe_left = 0.3
+    if in_run and G.jokers and G.jokers.T and type(G.jokers.T.x) == "number" then
+      safe_left = math.max(0.3, G.jokers.T.x - 0.1)
+    end
+    local safe_right = math.max(safe_left, room_w - bw - 0.3)
+    local safe_top = 0.25
+    local safe_bottom = math.max(safe_top, room_h - bh - 0.25)
+
+    local tx, ty
+    if resolved_mode == "near" then
+      local at = anchor.VT or anchor.T
+      if type(at) == "table" and type(at.x) == "number" and type(at.y) == "number" then
+        local ax, ay = at.x, at.y
+        local aw, ah = at.w or 0, at.h or 0
+        tx = ax + aw * 0.5 - bw * 0.5
+        local above_y = ay - bh - 0.28
+        if above_y < 0.35 then
+          -- Near top edge (e.g. Jokers/Consumables): automatically flip underneath!
+          ty = ay + ah + 0.22
         else
-          state.fade = math.max(0, 1 - 3 * (G.TIMERS.TOTAL - state.start_time))
-          cover_col[4] = math.min(cover_col[4], 2 * state.fade)
-          text_col[4] = math.min(text_col[4], state.fade)
-          if state.fade <= 0 then
-            if _active_toast == state.AT then
-              _active_toast = nil
-            end
-            pcall(function()
-              state.AT:remove()
-            end)
-            return true
-          end
+          ty = above_y
         end
-      end,
-    }))
+      else
+        resolved_mode = "stage"
+      end
+    end
+
+    if resolved_mode == "stage" then
+      local stage_cx = room_w * 0.6
+      if in_run and G.play and G.play.T and type(G.play.T.x) == "number" then
+        stage_cx = G.play.T.x + (G.play.T.w or 0) * 0.5
+      elseif in_run and G.jokers and G.jokers.T and type(G.jokers.T.x) == "number" then
+        stage_cx = G.jokers.T.x + (G.jokers.T.w or 0) * 0.5
+      end
+      tx = stage_cx - bw * 0.5
+      if in_run and G.jokers and G.jokers.T and type(G.jokers.T.h) == "number" then
+        ty = (G.jokers.T.y or 0) + G.jokers.T.h + 0.14
+      else
+        ty = 0.45
+      end
+    end
+
+    -- Universal 4-side viewport safe-zone clamp (never clips off top/bottom/right or covers left score HUD)
+    tx = math.max(safe_left, math.min(safe_right, tx))
+    ty = math.max(safe_top, math.min(safe_bottom, ty))
+
+    box:set_alignment({
+      major = G.ROOM_ATTACH,
+      type = "tli",
+      offset = { x = tx, y = ty },
+      bond = "Strong",
+    })
+    box:align_to_major()
+    box:recalculate()
+    box:hard_set_VT()
+    dyna_obj:pulse(0.35)
+
+    _toast = {
+      box = box,
+      dyna = dyna_obj,
+      cover_col = cover_col,
+      text_col = text_col,
+      elapsed = 0,
+      hold = hold_sec,
+      fade_dur = 0.35,
+      fading = false,
+      mode = resolved_mode,
+      stage = G.STAGE,
+    }
   end)
 end
 
@@ -426,16 +520,21 @@ end
 local ENDPOINTS = {}
 
 ENDPOINTS.health = function(_params)
+  local res = {
+    status = "ok",
+    mod = "auto-balatro-bridge",
+    version = "0.3.1",
+    bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
+    phase = state_mod.get_state_name(G and G.STATE),
+    ready_for_input = state_mod.is_ready_for_input(),
+  }
+  local toast_m = M.get_toast_metrics()
+  if toast_m then
+    res.active_toast = toast_m
+  end
   return {
     ok = true,
-    result = {
-      status = "ok",
-      mod = "auto-balatro-bridge",
-      version = "0.3.0",
-      bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
-      phase = state_mod.get_state_name(G and G.STATE),
-      ready_for_input = state_mod.is_ready_for_input(),
-    },
+    result = res,
   }
 end
 
@@ -524,7 +623,7 @@ ENDPOINTS.highlight = function(params)
     end
     if toast and toast ~= "" then
       local col = (intent == "discard") and "red" or "blue"
-      show_toast(toast, col, G.hand, 1.8)
+      show_toast(toast, col, G.hand, 2.2, "near")
     end
 
     return ok_immediate({
@@ -608,7 +707,7 @@ ENDPOINTS.highlight = function(params)
     toast = "AI PICK: " .. tostring(cname)
   end
   if toast and toast ~= "" then
-    show_toast(toast, "gold", anchor, 2.0)
+    show_toast(toast, "gold", anchor, 2.2, "near")
   end
 
   return ok_immediate({
@@ -626,8 +725,7 @@ ENDPOINTS.rearrange = function(params)
     return err_resp(code_r, msg_r)
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    local anchor = (params.target == "jokers" and G.jokers) or (params.target == "hand" and G.hand) or G.consumeables
-    show_toast(params.toast_text, "gold", anchor, 1.4)
+    show_toast(params.toast_text, "gold", nil, 2.0, "stage")
   end
   return ok_immediate({ action_performed = "rearrange" })
 end
@@ -679,7 +777,7 @@ ENDPOINTS.play = function(params)
   end
 
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "blue", G.hand, 1.6)
+    show_toast(params.toast_text, "blue", nil, 2.0, "stage")
   end
 
   local prev_hands_left = G.GAME.current_round.hands_left
@@ -756,7 +854,7 @@ ENDPOINTS.discard = function(params)
   end
 
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "red", G.hand, 1.5)
+    show_toast(params.toast_text, "red", nil, 2.0, "stage")
   end
 
   local prev_discards = G.GAME.current_round.discards_left
@@ -790,7 +888,7 @@ ENDPOINTS.select_blind = function(params)
     return err_resp("INTERNAL_ERROR", "select_blind_button not found")
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "gold", pane, 1.4)
+    show_toast(params.toast_text, "gold", nil, 2.0, "stage")
   end
   G.FUNCS.select_blind(btn)
   if params.wait == false then
@@ -817,7 +915,7 @@ ENDPOINTS.skip_blind = function(params)
     return err_resp("INTERNAL_ERROR", "Skip blind button not found")
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "gold", pane, 1.4)
+    show_toast(params.toast_text, "gold", nil, 2.0, "stage")
   end
   G.FUNCS.skip_blind(skip_btn)
   if params.wait == false then
@@ -853,7 +951,7 @@ ENDPOINTS.reroll_boss = function(params)
   end
 
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "red", G.blind_select_opts.boss, 1.5)
+    show_toast(params.toast_text, "red", nil, 2.0, "stage")
   end
 
   G.FUNCS.reroll_boss({})
@@ -929,7 +1027,7 @@ ENDPOINTS.reroll = function(params)
     return err_resp("NOT_ALLOWED", string.format("Insufficient funds to reroll (cost $%d, have $%d)", cost, G.GAME.dollars))
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "green", G.shop_jokers, 1.3)
+    show_toast(params.toast_text, "green", nil, 2.0, "stage")
   end
   G.FUNCS.reroll_shop(nil)
   if params.wait == false then
@@ -980,7 +1078,7 @@ ENDPOINTS.buy = function(params)
       mock_btn = card.children.buy_button.definition
     end
     if type(params.toast_text) == "string" and params.toast_text ~= "" then
-      show_toast(params.toast_text, "gold", card, 1.5)
+      show_toast(params.toast_text, "gold", nil, 2.0, "stage")
     end
     G.FUNCS.use_card(mock_btn)
   else
@@ -991,7 +1089,7 @@ ENDPOINTS.buy = function(params)
       end
     end
     if type(params.toast_text) == "string" and params.toast_text ~= "" then
-      show_toast(params.toast_text, "gold", card, 1.5)
+      show_toast(params.toast_text, "gold", nil, 2.0, "stage")
     end
     local mock_btn = { config = { ref_table = card, id = btn_id } }
     local ok_buy = G.FUNCS.buy_from_shop(mock_btn)
@@ -1033,7 +1131,7 @@ ENDPOINTS.sell = function(params)
     return err_resp("NOT_ALLOWED", "Cannot sell an Eternal card")
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "red", card, 1.4)
+    show_toast(params.toast_text, "red", nil, 2.0, "stage")
   end
   G.FUNCS.sell_card({ config = { ref_table = card } })
 
@@ -1080,7 +1178,7 @@ ENDPOINTS.use_consumable = function(params)
     return err_resp("NOT_ALLOWED", "Consumable cannot be used right now (check target card selection requirements)")
   end
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "purple", card, 1.5)
+    show_toast(params.toast_text, "purple", nil, 2.0, "stage")
   end
   G.FUNCS.use_card({ config = { ref_table = card } }, true, true)
   if params.wait == false then
@@ -1124,7 +1222,7 @@ ENDPOINTS.pack_action = function(params)
   end
 
   if type(params.toast_text) == "string" and params.toast_text ~= "" then
-    show_toast(params.toast_text, "gold", card, 1.5)
+    show_toast(params.toast_text, "gold", nil, 2.0, "stage")
   end
 
   local prev_choices = G.GAME.pack_choices or 1

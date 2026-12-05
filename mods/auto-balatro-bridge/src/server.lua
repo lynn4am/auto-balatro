@@ -226,6 +226,11 @@ local function step_client(c, dt)
 end
 
 function M.update(dt)
+  -- Always advance wall-clock toast animations/dismissal cleanly every frame!
+  if actions_mod.update_toast then
+    pcall(actions_mod.update_toast, dt or 0.016)
+  end
+
   if not M.server_sock then
     return
   end
