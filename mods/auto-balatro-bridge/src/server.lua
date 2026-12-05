@@ -185,7 +185,8 @@ local function step_client(c, dt)
       elseif http_method == "GET" then
         send_http_json(c.sock, 200, "OK", {
           service = "auto-balatro-bridge",
-          version = "0.1.0",
+          version = "0.3.0",
+          bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
           phase = state_mod.get_state_name(G and G.STATE),
         })
         return true
@@ -257,22 +258,33 @@ function M.update(dt)
   -- 3. Advance deferred action settlement check without blocking rendering!
   if M.pending_job then
     local job = M.pending_job
-    job.elapsed = job.elapsed + (dt or 0.016)
-    if job.elapsed >= job.min_delay then
-      local ok_chk, settled = pcall(job.check)
-      if ok_chk and settled then
-        M.pending_job = nil
-        local st = state_mod.get_gamestate()
-        st.action_performed = job.method
-        st.settled = true
-        send_rpc_result(job.sock, job.req_id, st)
-      elseif job.elapsed >= job.timeout then
-        M.pending_job = nil
-        local st = state_mod.get_gamestate()
-        st.action_performed = job.method
-        st.settled = false
-        st.warning = "Action timed out waiting for animation settlement; returning latest state"
-        send_rpc_result(job.sock, job.req_id, st)
+    -- Detect orphaned/disconnected client socket immediately so it never holds BUSY lock until timeout
+    local ok_probe, _, probe_err = pcall(function()
+      return job.sock:receive(1)
+    end)
+    if (not ok_probe) or probe_err == "closed" then
+      pcall(function()
+        job.sock:close()
+      end)
+      M.pending_job = nil
+    else
+      job.elapsed = job.elapsed + (dt or 0.016)
+      if job.elapsed >= job.min_delay then
+        local ok_chk, settled = pcall(job.check)
+        if ok_chk and settled then
+          M.pending_job = nil
+          local st = state_mod.get_gamestate()
+          st.action_performed = job.method
+          st.settled = true
+          send_rpc_result(job.sock, job.req_id, st)
+        elseif job.elapsed >= job.timeout then
+          M.pending_job = nil
+          local st = state_mod.get_gamestate()
+          st.action_performed = job.method
+          st.settled = false
+          st.warning = "Action timed out waiting for animation settlement; returning latest state"
+          send_rpc_result(job.sock, job.req_id, st)
+        end
       end
     end
   end

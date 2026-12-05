@@ -44,6 +44,286 @@ local function area_contains(area, card)
   return false
 end
 
+-- UTF-8 safe truncation so non-ASCII toasts (CJK / suit symbols) are never split mid-character.
+local function utf8_truncate(str, max_chars)
+  local s = tostring(str or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if s == "" then
+    return ""
+  end
+  local i = 1
+  local len = #s
+  local count = 0
+  while i <= len do
+    local b = string.byte(s, i)
+    local char_len = 1
+    if b >= 240 then
+      char_len = 4
+    elseif b >= 224 then
+      char_len = 3
+    elseif b >= 192 then
+      char_len = 2
+    end
+    count = count + 1
+    if count > max_chars then
+      return s:sub(1, i - 1) .. "..."
+    end
+    i = i + char_len
+  end
+  return s
+end
+
+-- Active non-blocking native toast reference (dismissed before spawning a replacement so toasts never stack).
+local _active_toast = nil
+
+local function dismiss_active_toast()
+  if _active_toast then
+    local old = _active_toast
+    _active_toast = nil
+    pcall(function()
+      if not old.REMOVED then
+        old:remove()
+      end
+    end)
+  end
+end
+
+-- Native, non-blocking pixel floating banner (`blocking = false` so `is_base_queue_idle()` is NEVER stalled).
+-- Automatically selects `G.FONTS[2]` (NotoSansSC-Bold.ttf) whenever text contains non-ASCII UTF-8 bytes
+-- so English Balatro clients (`m6x11plus.ttf`) render CJK and suit symbols cleanly with zero tofu boxes.
+local function show_toast(text, colour_key, major, hold)
+  if not G or not G.E_MANAGER or not UIBox or not DynaText or not Event then
+    return
+  end
+  local clean = utf8_truncate(text, 34)
+  if clean == "" then
+    return
+  end
+
+  pcall(function()
+    local base_col = G.C.BLUE
+    if colour_key == "red" then
+      base_col = G.C.RED
+    elseif colour_key == "gold" then
+      base_col = G.C.GOLD
+    elseif colour_key == "green" then
+      base_col = G.C.GREEN
+    elseif colour_key == "purple" then
+      base_col = G.C.PURPLE
+    elseif colour_key == "white" then
+      base_col = G.C.UI.TEXT_DARK
+    end
+
+    local cover_col = copy_table(base_col)
+    local text_col = copy_table(G.C.WHITE)
+    local hold_sec = (tonumber(hold) or 1.6) + 0.1 * (G.SPEEDFACTOR or 1)
+
+    local picked_font = (G.LANG and G.LANG.font) or nil
+    if clean:find("[\128-\255]") ~= nil and G.FONTS then
+      if G.FONTS[2] and G.FONTS[2].FONT then
+        picked_font = G.FONTS[2]
+      elseif G.FONTS[9] and G.FONTS[9].FONT then
+        picked_font = G.FONTS[9]
+      end
+    end
+
+    local anchor = major or G.ROOM_ATTACH
+    local align_mode = major and "tm" or "tm"
+    local offset = major and { x = 0, y = -0.35 } or { x = 0, y = 0.55 }
+    local state = { AT = nil, dyna = nil, start_time = nil, fade = 1 }
+
+    G.E_MANAGER:add_event(Event({
+      trigger = "after",
+      delay = 0,
+      blockable = false,
+      blocking = false,
+      func = function()
+        pcall(function()
+          dismiss_active_toast()
+          local dyna_cfg = {
+            scale = 0.52,
+            string = clean,
+            colours = { text_col },
+            float = true,
+            shadow = true,
+            silent = true,
+            pop_in = 0,
+            pop_in_rate = 8,
+          }
+          if picked_font then
+            dyna_cfg.font = picked_font
+          end
+          local dyna_obj = DynaText(dyna_cfg)
+          state.AT = UIBox({
+            T = { 0, 0, 0, 0 },
+            definition = {
+              n = G.UIT.ROOT,
+              config = {
+                align = "cm",
+                padding = 0.12,
+                r = 0.12,
+                emboss = 0.05,
+                colour = cover_col,
+              },
+              nodes = {
+                { n = G.UIT.O, config = { draw_layer = 1, object = dyna_obj } },
+              },
+            },
+            config = {
+              align = align_mode,
+              offset = offset,
+              major = anchor,
+            },
+          })
+          state.AT.attention_text = true
+          state.dyna = dyna_obj
+          _active_toast = state.AT
+          dyna_obj:pulse(0.35)
+        end)
+        return true
+      end,
+    }))
+
+    G.E_MANAGER:add_event(Event({
+      trigger = "after",
+      delay = hold_sec,
+      blockable = false,
+      blocking = false,
+      func = function()
+        if not state.AT or state.AT.REMOVED then
+          return true
+        end
+        if not state.start_time then
+          state.start_time = G.TIMERS.TOTAL
+          pcall(function()
+            if state.dyna then
+              state.dyna:pop_out(4)
+            end
+          end)
+        else
+          state.fade = math.max(0, 1 - 3 * (G.TIMERS.TOTAL - state.start_time))
+          cover_col[4] = math.min(cover_col[4], 2 * state.fade)
+          text_col[4] = math.min(text_col[4], state.fade)
+          if state.fade <= 0 then
+            if _active_toast == state.AT then
+              _active_toast = nil
+            end
+            pcall(function()
+              state.AT:remove()
+            end)
+            return true
+          end
+        end
+      end,
+    }))
+  end)
+end
+
+-- Reusable safe permutation helper for `jokers`, `hand`, or `consumables`.
+local function apply_rearrange(target, order)
+  if type(target) ~= "string" or type(order) ~= "table" then
+    return false, "BAD_REQUEST", "Provide `target` ('jokers'|'hand'|'consumables') and `order` (0-based permutation)"
+  end
+
+  local area = nil
+  if target == "jokers" then
+    area = G and G.jokers
+  elseif target == "hand" then
+    if G.STATE ~= G.STATES.SELECTING_HAND and not state_mod.is_pack_state(G.STATE) then
+      return false, "INVALID_STATE", "Can only rearrange hand during hand selection or pack phase"
+    end
+    area = G and G.hand
+  elseif target == "consumables" then
+    area = G and G.consumeables
+  else
+    return false, "BAD_REQUEST", "Unknown rearrange target: " .. tostring(target)
+  end
+
+  if not area or type(area.cards) ~= "table" then
+    return false, "NOT_ALLOWED", "Target card area is empty or unavailable"
+  end
+
+  local n = #area.cards
+  if #order ~= n then
+    return false, "BAD_REQUEST", string.format("Order length (%d) must match current %s count (%d)", #order, target, n)
+  end
+
+  local seen = {}
+  local new_cards = {}
+  for i, idx0 in ipairs(order) do
+    if type(idx0) ~= "number" or math.floor(idx0) ~= idx0 or idx0 < 0 or idx0 >= n or seen[idx0] then
+      return false, "BAD_REQUEST", "Invalid or duplicate index in permutation: " .. tostring(idx0)
+    end
+    seen[idx0] = true
+    new_cards[i] = area.cards[idx0 + 1]
+  end
+
+  for i = 1, n do
+    area.cards[i] = new_cards[i]
+    -- Ensure monotonic T.x immediately so same-frame play_cards_from_highlighted sorts left-to-right accurately!
+    if area.cards[i].T then
+      area.cards[i].T.x = (area.T and area.T.x or 0) + (i - 1) * 1.1
+    end
+  end
+
+  area:set_ranks()
+  area:align_cards()
+  if target == "hand" and G.STATE == G.STATES.SELECTING_HAND and G.hand.highlighted and #G.hand.highlighted > 0 then
+    table.sort(G.hand.highlighted, function(a, b)
+      return (a.T and a.T.x or 0) < (b.T and b.T.x or 0)
+    end)
+    G.hand:parse_highlighted()
+  end
+
+  return true, nil, nil
+end
+
+-- Map original pre-rearrange 0-based hand indices through an optional `hand_order` permutation
+-- so callers can pass BOTH `cards` (original indices) and `hand_order` atomically without index drift.
+local function apply_compound_hand_setup(cards, hand_order, clear_first, preserve_order)
+  if not G or not G.hand or type(G.hand.cards) ~= "table" then
+    return false, "INVALID_STATE", "Hand is not available right now"
+  end
+
+  local resolved_objs = nil
+  if type(cards) == "table" then
+    resolved_objs = {}
+    local seen = {}
+    for _, idx0 in ipairs(cards) do
+      if type(idx0) ~= "number" or math.floor(idx0) ~= idx0 or idx0 < 0 or idx0 >= #G.hand.cards then
+        return false, "BAD_REQUEST", "Invalid hand card index: " .. tostring(idx0)
+      end
+      if not seen[idx0] then
+        seen[idx0] = true
+        resolved_objs[#resolved_objs + 1] = G.hand.cards[idx0 + 1]
+      end
+    end
+  end
+
+  if type(hand_order) == "table" then
+    local ok_r, code_r, msg_r = apply_rearrange("hand", hand_order)
+    if not ok_r then
+      return false, code_r, msg_r
+    end
+  end
+
+  if resolved_objs ~= nil then
+    local mapped = {}
+    for _, obj in ipairs(resolved_objs) do
+      for i, c in ipairs(G.hand.cards) do
+        if c == obj then
+          mapped[#mapped + 1] = i - 1
+          break
+        end
+      end
+    end
+    -- If `hand_order` was explicitly supplied, keep its physical left-to-right order; otherwise allow `preserve_order`.
+    local should_preserve = preserve_order and (type(hand_order) ~= "table")
+    return true, nil, mapped, should_preserve
+  end
+
+  return true, nil, nil, preserve_order
+end
+
 -- Helper: highlight specific 0-based indices in G.hand safely (respecting Cerulean Bell forced_selection).
 -- If `preserve_order == true` and `indices` is non-ascending (e.g. [3, 2] for Hanging Chad or [7, 1] for Death),
 -- locally swaps those target cards within their occupied G.hand slots and refreshes monotonic T.x so vanilla
@@ -151,7 +431,7 @@ ENDPOINTS.health = function(_params)
     result = {
       status = "ok",
       mod = "auto-balatro-bridge",
-      version = "0.2.0",
+      version = "0.3.0",
       bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
       phase = state_mod.get_state_name(G and G.STATE),
       ready_for_input = state_mod.is_ready_for_input(),
@@ -197,86 +477,162 @@ ENDPOINTS.start_run = function(params)
   end, 12.0)
 end
 
--- Advisor signature action: visually pop up / highlight recommended cards in hand WITHOUT playing/discarding!
+-- Advisor signature action: visually highlight recommended cards in hand, Shop, or Booster Pack!
+-- Supports `target_area` ('hand'|'shop_jokers'|'shop_vouchers'|'shop_boosters'|'pack'),
+-- `intent` ('play'|'discard'|'buy'), optional `joker_order`, `hand_order`, and native `toast_text`.
 ENDPOINTS.highlight = function(params)
   params = params or {}
-  if not G or (G.STATE ~= G.STATES.SELECTING_HAND and not state_mod.is_pack_state(G.STATE)) then
-    return err_resp("INVALID_STATE", "Can only highlight hand cards during SELECTING_HAND or booster pack phase")
+  local target_area = params.target_area or "hand"
+  local intent = params.intent or (target_area == "hand" and "play" or "buy")
+
+  if type(params.joker_order) == "table" then
+    local ok_j, code_j, msg_j = apply_rearrange("jokers", params.joker_order)
+    if not ok_j then
+      return err_resp(code_j, msg_j)
+    end
   end
-  local cards = params.cards or {}
-  if type(cards) ~= "table" then
-    return err_resp("BAD_REQUEST", "`cards` must be an array of 0-based hand indices")
+
+  if target_area == "hand" then
+    if not G or (G.STATE ~= G.STATES.SELECTING_HAND and not state_mod.is_pack_state(G.STATE)) then
+      return err_resp("INVALID_STATE", "Can only highlight hand cards during SELECTING_HAND or booster pack phase")
+    end
+    local cards = params.cards or {}
+    if type(cards) ~= "table" then
+      return err_resp("BAD_REQUEST", "`cards` must be an array of 0-based hand indices")
+    end
+
+    local ok_setup, code_setup, mapped_or_msg, should_preserve =
+      apply_compound_hand_setup(cards, params.hand_order, params.clear_first, intent == "play")
+    if not ok_setup then
+      return err_resp(code_setup, mapped_or_msg)
+    end
+
+    local ok_h, msg_h = apply_hand_highlight(mapped_or_msg or {}, params.clear_first, should_preserve)
+    if not ok_h then
+      return err_resp("BAD_REQUEST", msg_h)
+    end
+
+    for _, hc in ipairs(G.hand.highlighted or {}) do
+      pcall(function()
+        hc:juice_up(0.25, 0.25)
+      end)
+    end
+
+    local toast = params.toast_text
+    if (toast == nil or toast == "") and #(mapped_or_msg or {}) > 0 then
+      toast = (intent == "discard") and "AI: DISCARD" or "AI: PLAY"
+    end
+    if toast and toast ~= "" then
+      local col = (intent == "discard") and "red" or "blue"
+      show_toast(toast, col, G.hand, 1.8)
+    end
+
+    return ok_immediate({
+      action_performed = "highlight",
+      highlight_intent = intent,
+      target_area = target_area,
+    })
   end
-  local ok, msg = apply_hand_highlight(cards, params.clear_first)
-  if not ok then
-    return err_resp("BAD_REQUEST", msg)
+
+  -- Shop & Booster Pack visual cue: uses `area:add_to_highlighted(card)` so native BUY/USE stays open!
+  local area = nil
+  local is_shop_area = false
+  if target_area == "shop_jokers" then
+    area = G and G.shop_jokers
+    is_shop_area = true
+  elseif target_area == "shop_vouchers" then
+    area = G and G.shop_vouchers
+    is_shop_area = true
+  elseif target_area == "shop_boosters" then
+    area = G and G.shop_booster
+    is_shop_area = true
+  elseif target_area == "pack" then
+    area = G and G.pack_cards
+  else
+    return err_resp("BAD_REQUEST", "Unknown target_area: " .. tostring(target_area))
   end
-  return ok_immediate({ action_performed = "highlight" })
+
+  if is_shop_area and (not G or G.STATE ~= G.STATES.SHOP) then
+    return err_resp("INVALID_STATE", "Can only highlight shop items during SHOP phase")
+  end
+  if target_area == "pack" and (not G or not state_mod.is_pack_state(G.STATE)) then
+    return err_resp("INVALID_STATE", "Can only highlight pack cards while a booster pack is open")
+  end
+  if not area or type(area.cards) ~= "table" then
+    return err_resp("NOT_ALLOWED", "Target card area is empty or unavailable")
+  end
+
+  local indices = params.cards
+  if type(indices) ~= "table" then
+    if type(params.index) == "number" then
+      indices = { params.index }
+    else
+      return err_resp("BAD_REQUEST", "Provide `cards` (array of 0-based indices) or `index`")
+    end
+  end
+
+  if is_shop_area then
+    for _, sa in ipairs({ G.shop_jokers, G.shop_vouchers, G.shop_booster }) do
+      if sa and sa.unhighlight_all then
+        pcall(function()
+          sa:unhighlight_all()
+        end)
+      end
+    end
+  elseif area.unhighlight_all then
+    pcall(function()
+      area:unhighlight_all()
+    end)
+  end
+
+  local picked_cards = {}
+  for _, idx0 in ipairs(indices) do
+    if type(idx0) ~= "number" or math.floor(idx0) ~= idx0 or idx0 < 0 or idx0 >= #area.cards then
+      return err_resp("BAD_REQUEST", string.format("Invalid %s index: %s", target_area, tostring(idx0)))
+    end
+    local card = area.cards[idx0 + 1]
+    picked_cards[#picked_cards + 1] = card
+  end
+
+  for _, card in ipairs(picked_cards) do
+    pcall(function()
+      area:add_to_highlighted(card)
+      card:juice_up(0.3, 0.3)
+    end)
+  end
+
+  local anchor = picked_cards[1] or area
+  local toast = params.toast_text
+  if (toast == nil or toast == "") and #picked_cards > 0 then
+    local cname = (picked_cards[1].ability and picked_cards[1].ability.name) or "PICK"
+    toast = "AI PICK: " .. tostring(cname)
+  end
+  if toast and toast ~= "" then
+    show_toast(toast, "gold", anchor, 2.0)
+  end
+
+  return ok_immediate({
+    action_performed = "highlight",
+    highlight_intent = intent,
+    target_area = target_area,
+  })
 end
 
 -- Rearrange hand, jokers, or consumables (0-based permutation)
 ENDPOINTS.rearrange = function(params)
   params = params or {}
-  local target = params.target -- "jokers" | "hand" | "consumables"
-  local order = params.order
-  if type(target) ~= "string" or type(order) ~= "table" then
-    return err_resp("BAD_REQUEST", "Provide `target` ('jokers'|'hand'|'consumables') and `order` (0-based permutation)")
+  local ok_r, code_r, msg_r = apply_rearrange(params.target, params.order)
+  if not ok_r then
+    return err_resp(code_r, msg_r)
   end
-
-  local area = nil
-  if target == "jokers" then
-    area = G and G.jokers
-  elseif target == "hand" then
-    if G.STATE ~= G.STATES.SELECTING_HAND and not state_mod.is_pack_state(G.STATE) then
-      return err_resp("INVALID_STATE", "Can only rearrange hand during hand selection or pack phase")
-    end
-    area = G and G.hand
-  elseif target == "consumables" then
-    area = G and G.consumeables
-  else
-    return err_resp("BAD_REQUEST", "Unknown rearrange target: " .. tostring(target))
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    local anchor = (params.target == "jokers" and G.jokers) or (params.target == "hand" and G.hand) or G.consumeables
+    show_toast(params.toast_text, "gold", anchor, 1.4)
   end
-
-  if not area or type(area.cards) ~= "table" then
-    return err_resp("NOT_ALLOWED", "Target card area is empty or unavailable")
-  end
-
-  local n = #area.cards
-  if #order ~= n then
-    return err_resp("BAD_REQUEST", string.format("Order length (%d) must match current %s count (%d)", #order, target, n))
-  end
-
-  local seen = {}
-  local new_cards = {}
-  for i, idx0 in ipairs(order) do
-    if type(idx0) ~= "number" or idx0 < 0 or idx0 >= n or seen[idx0] then
-      return err_resp("BAD_REQUEST", "Invalid or duplicate index in permutation: " .. tostring(idx0))
-    end
-    seen[idx0] = true
-    new_cards[i] = area.cards[idx0 + 1]
-  end
-
-  for i = 1, n do
-    area.cards[i] = new_cards[i]
-    -- Ensure monotonic T.x immediately so same-frame play_cards_from_highlighted sorts left-to-right accurately!
-    if area.cards[i].T then
-      area.cards[i].T.x = (area.T and area.T.x or 0) + (i - 1) * 1.1
-    end
-  end
-
-  area:set_ranks()
-  area:align_cards()
-  if target == "hand" and G.STATE == G.STATES.SELECTING_HAND and G.hand.highlighted and #G.hand.highlighted > 0 then
-    table.sort(G.hand.highlighted, function(a, b)
-      return a.T.x < b.T.x
-    end)
-    G.hand:parse_highlighted()
-  end
-
   return ok_immediate({ action_performed = "rearrange" })
 end
 
--- Play cards (either specified 0-based `cards` or currently highlighted cards if `cards` omitted)
+-- Play cards (optional atomic `joker_order` / `hand_order` / `toast_text`, plus `cards` or currently highlighted)
 ENDPOINTS.play = function(params)
   params = params or {}
   if not G or G.STATE ~= G.STATES.SELECTING_HAND then
@@ -286,13 +642,30 @@ ENDPOINTS.play = function(params)
     return err_resp("BUSY", "Game animations are still settling")
   end
 
+  if type(params.joker_order) == "table" then
+    local ok_j, code_j, msg_j = apply_rearrange("jokers", params.joker_order)
+    if not ok_j then
+      return err_resp(code_j, msg_j)
+    end
+  end
+
   if type(params.cards) == "table" then
     if #params.cards == 0 then
       return err_resp("BAD_REQUEST", "Must specify at least 1 card to play")
     end
-    local ok, msg = apply_hand_highlight(params.cards, true, true)
+    local ok_setup, code_setup, mapped_or_msg, should_preserve =
+      apply_compound_hand_setup(params.cards, params.hand_order, true, true)
+    if not ok_setup then
+      return err_resp(code_setup, mapped_or_msg)
+    end
+    local ok, msg = apply_hand_highlight(mapped_or_msg, true, should_preserve)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
+    end
+  elseif type(params.hand_order) == "table" then
+    local ok_h, code_h, msg_h = apply_rearrange("hand", params.hand_order)
+    if not ok_h then
+      return err_resp(code_h, msg_h)
     end
   end
 
@@ -303,6 +676,10 @@ ENDPOINTS.play = function(params)
   local play_btn = G.buttons and UIBox:get_UIE_by_ID("play_button", G.buttons.UIRoot)
   if not play_btn then
     return err_resp("INTERNAL_ERROR", "Play button UI element not found")
+  end
+
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "blue", G.hand, 1.6)
   end
 
   local prev_hands_left = G.GAME.current_round.hands_left
@@ -329,7 +706,7 @@ ENDPOINTS.play = function(params)
   end, 15.0)
 end
 
--- Discard cards
+-- Discard cards (optional atomic `joker_order` / `hand_order` / `toast_text`)
 ENDPOINTS.discard = function(params)
   params = params or {}
   if not G or G.STATE ~= G.STATES.SELECTING_HAND then
@@ -342,13 +719,30 @@ ENDPOINTS.discard = function(params)
     return err_resp("NOT_ALLOWED", "No discards remaining this round")
   end
 
+  if type(params.joker_order) == "table" then
+    local ok_j, code_j, msg_j = apply_rearrange("jokers", params.joker_order)
+    if not ok_j then
+      return err_resp(code_j, msg_j)
+    end
+  end
+
   if type(params.cards) == "table" then
     if #params.cards == 0 then
       return err_resp("BAD_REQUEST", "Must specify at least 1 card to discard")
     end
-    local ok, msg = apply_hand_highlight(params.cards, true)
+    local ok_setup, code_setup, mapped_or_msg, should_preserve =
+      apply_compound_hand_setup(params.cards, params.hand_order, true, false)
+    if not ok_setup then
+      return err_resp(code_setup, mapped_or_msg)
+    end
+    local ok, msg = apply_hand_highlight(mapped_or_msg, true, should_preserve)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
+    end
+  elseif type(params.hand_order) == "table" then
+    local ok_h, code_h, msg_h = apply_rearrange("hand", params.hand_order)
+    if not ok_h then
+      return err_resp(code_h, msg_h)
     end
   end
 
@@ -359,6 +753,10 @@ ENDPOINTS.discard = function(params)
   local discard_btn = G.buttons and UIBox:get_UIE_by_ID("discard_button", G.buttons.UIRoot)
   if not discard_btn then
     return err_resp("INTERNAL_ERROR", "Discard button UI element not found")
+  end
+
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "red", G.hand, 1.5)
   end
 
   local prev_discards = G.GAME.current_round.discards_left
@@ -391,6 +789,9 @@ ENDPOINTS.select_blind = function(params)
   if not btn then
     return err_resp("INTERNAL_ERROR", "select_blind_button not found")
   end
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "gold", pane, 1.4)
+  end
   G.FUNCS.select_blind(btn)
   if params.wait == false then
     return ok_immediate({ action_performed = "select_blind", settled = false })
@@ -415,6 +816,9 @@ ENDPOINTS.skip_blind = function(params)
   if not skip_btn then
     return err_resp("INTERNAL_ERROR", "Skip blind button not found")
   end
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "gold", pane, 1.4)
+  end
   G.FUNCS.skip_blind(skip_btn)
   if params.wait == false then
     return ok_immediate({ action_performed = "skip_blind", settled = false })
@@ -425,6 +829,44 @@ ENDPOINTS.skip_blind = function(params)
     end
     return (G.STATE == G.STATES.BLIND_SELECT and G.GAME.blind_on_deck ~= on_deck) or state_mod.is_pack_state(G.STATE)
   end, 10.0)
+end
+
+-- Reroll the upcoming Boss Blind using Director's Cut or Retcon voucher ($10)
+ENDPOINTS.reroll_boss = function(params)
+  params = params or {}
+  if not G or G.STATE ~= G.STATES.BLIND_SELECT then
+    return err_resp("INVALID_STATE", "Can only reroll Boss Blind during BLIND_SELECT phase")
+  end
+  if not G.blind_select_opts or not G.blind_select_opts.boss then
+    return err_resp("NOT_ALLOWED", "Boss blind pane is not ready")
+  end
+  local used_v = (G.GAME and G.GAME.used_vouchers) or {}
+  local boss_rerolled = (G.GAME and G.GAME.round_resets and G.GAME.round_resets.boss_rerolled == true) or false
+  local has_voucher = (used_v["v_retcon"] == true) or (used_v["v_directors_cut"] == true and not boss_rerolled)
+  if not has_voucher then
+    return err_resp("NOT_ALLOWED", "Requires Retcon or an unused Director's Cut voucher this Ante")
+  end
+  local max_debt = (G.GAME and G.GAME.bankrupt_at) or 0
+  local dollars = (G.GAME and G.GAME.dollars) or 0
+  if (dollars - 10) < max_debt then
+    return err_resp("NOT_ALLOWED", string.format("Insufficient funds to reroll Boss Blind (cost $10, have $%d)", dollars))
+  end
+
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "red", G.blind_select_opts.boss, 1.5)
+  end
+
+  G.FUNCS.reroll_boss({})
+  if params.wait == false then
+    return ok_immediate({ action_performed = "reroll_boss", settled = false })
+  end
+  return ok_deferred(function()
+    local rerolling = G.CONTROLLER and G.CONTROLLER.locks and G.CONTROLLER.locks.boss_reroll
+    return (not rerolling)
+      and state_mod.is_base_queue_idle()
+      and state_mod.is_ready_for_input()
+      and G.STATE == G.STATES.BLIND_SELECT
+  end, 8.0)
 end
 
 -- Dismiss Ante 8 victory overlay to continue into Endless Mode
@@ -486,6 +928,9 @@ ENDPOINTS.reroll = function(params)
   if (G.GAME.dollars - cost) < max_debt then
     return err_resp("NOT_ALLOWED", string.format("Insufficient funds to reroll (cost $%d, have $%d)", cost, G.GAME.dollars))
   end
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "green", G.shop_jokers, 1.3)
+  end
   G.FUNCS.reroll_shop(nil)
   if params.wait == false then
     return ok_immediate({ action_performed = "reroll", settled = false })
@@ -534,9 +979,20 @@ ENDPOINTS.buy = function(params)
     if card.children and card.children.buy_button and card.children.buy_button.definition then
       mock_btn = card.children.buy_button.definition
     end
+    if type(params.toast_text) == "string" and params.toast_text ~= "" then
+      show_toast(params.toast_text, "gold", card, 1.5)
+    end
     G.FUNCS.use_card(mock_btn)
   else
     local btn_id = (params.buy_and_use == true) and "buy_and_use" or nil
+    if btn_id == "buy_and_use" and card.ability and card.ability.consumeable then
+      if type(card.can_use_consumeable) == "function" and not card:can_use_consumeable() then
+        return err_resp("NOT_ALLOWED", "This consumable cannot be used directly from the Shop (requires hand card targets)")
+      end
+    end
+    if type(params.toast_text) == "string" and params.toast_text ~= "" then
+      show_toast(params.toast_text, "gold", card, 1.5)
+    end
     local mock_btn = { config = { ref_table = card, id = btn_id } }
     local ok_buy = G.FUNCS.buy_from_shop(mock_btn)
     if ok_buy == false then
@@ -576,6 +1032,9 @@ ENDPOINTS.sell = function(params)
   if card.ability and card.ability.eternal then
     return err_resp("NOT_ALLOWED", "Cannot sell an Eternal card")
   end
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "red", card, 1.4)
+  end
   G.FUNCS.sell_card({ config = { ref_table = card } })
 
   if params.wait == false then
@@ -587,22 +1046,41 @@ ENDPOINTS.sell = function(params)
   end, 5.0)
 end
 
--- Use a held consumable (`index`: 0-based, optional `hand_cards`: 0-based indices; preserves left-to-right order for Death)
+-- Use a held consumable (`index`: 0-based, optional `hand_cards` / `joker_order` / `hand_order` / `toast_text`)
 ENDPOINTS.use_consumable = function(params)
   params = params or {}
   local idx0 = params.index
   if type(idx0) ~= "number" or not G.consumeables or not G.consumeables.cards or not G.consumeables.cards[idx0 + 1] then
     return err_resp("BAD_REQUEST", "Invalid consumable `index`")
   end
+  if type(params.joker_order) == "table" then
+    local ok_j, code_j, msg_j = apply_rearrange("jokers", params.joker_order)
+    if not ok_j then
+      return err_resp(code_j, msg_j)
+    end
+  end
   if type(params.hand_cards) == "table" then
-    local ok, msg = apply_hand_highlight(params.hand_cards, true, true)
+    local ok_setup, code_setup, mapped_or_msg, should_preserve =
+      apply_compound_hand_setup(params.hand_cards, params.hand_order, true, true)
+    if not ok_setup then
+      return err_resp(code_setup, mapped_or_msg)
+    end
+    local ok, msg = apply_hand_highlight(mapped_or_msg, true, should_preserve)
     if not ok then
       return err_resp("BAD_REQUEST", msg)
+    end
+  elseif type(params.hand_order) == "table" then
+    local ok_h, code_h, msg_h = apply_rearrange("hand", params.hand_order)
+    if not ok_h then
+      return err_resp(code_h, msg_h)
     end
   end
   local card = G.consumeables.cards[idx0 + 1]
   if not card:can_use_consumeable() then
     return err_resp("NOT_ALLOWED", "Consumable cannot be used right now (check target card selection requirements)")
+  end
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "purple", card, 1.5)
   end
   G.FUNCS.use_card({ config = { ref_table = card } }, true, true)
   if params.wait == false then
@@ -643,6 +1121,10 @@ ENDPOINTS.pack_action = function(params)
     if not card:can_use_consumeable() then
       return err_resp("NOT_ALLOWED", "Pack consumable requires valid `hand_cards` target selection first")
     end
+  end
+
+  if type(params.toast_text) == "string" and params.toast_text ~= "" then
+    show_toast(params.toast_text, "gold", card, 1.5)
   end
 
   local prev_choices = G.GAME.pack_choices or 1

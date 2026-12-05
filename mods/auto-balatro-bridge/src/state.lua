@@ -4,7 +4,7 @@
 local json = require("auto_balatro.json")
 
 local M = {
-  BRIDGE_SCHEMA_VERSION = 3,
+  BRIDGE_SCHEMA_VERSION = 4,
 }
 
 local PACK_STATE_NAMES = {
@@ -288,6 +288,7 @@ local function extract_card(card, index0, include_hidden, mask_hidden)
     obj.edition = extract_edition(card.edition)
     obj.seal = card.seal or nil
     obj.rarity = center.rarity or nil
+    obj.blueprint_compat = (center.blueprint_compat ~= false)
     obj.ability = sanitize_ability(ab)
     obj.effect_text = effect_text
   end
@@ -391,6 +392,17 @@ local function extract_blinds()
     end
     out.blind_on_deck = G.GAME.blind_on_deck or nil
   end
+
+  local boss_rerolled = (rr and rr.boss_rerolled == true) or false
+  local can_reroll_boss = false
+  if G.STATE == G.STATES.BLIND_SELECT and G.GAME.used_vouchers then
+    local afford = ((G.GAME.dollars or 0) - (G.GAME.bankrupt_at or 0)) >= 10
+    local has_voucher = (G.GAME.used_vouchers["v_retcon"] == true)
+      or (G.GAME.used_vouchers["v_directors_cut"] == true and not boss_rerolled)
+    can_reroll_boss = afford and has_voucher
+  end
+  out.boss_rerolled = boss_rerolled
+  out.can_reroll_boss = can_reroll_boss
 
   return out
 end
@@ -534,6 +546,7 @@ function M.get_gamestate(opts)
     reroll_cost = cr.reroll_cost or 0,
     free_rerolls = cr.free_rerolls or 0,
     only_hand = cr.only_hand or nil,
+    most_played_poker_hand = cr.most_played_poker_hand or nil,
     ancient_suit = (cr.ancient_card and cr.ancient_card.suit and SUIT_SHORT[cr.ancient_card.suit]) or nil,
     castle_suit = (cr.castle_card and cr.castle_card.suit and SUIT_SHORT[cr.castle_card.suit]) or nil,
     idol_card = (cr.idol_card and {
