@@ -10,6 +10,7 @@ from auto_balatro.engine.hand_eval import evaluate_poker_hand
 from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary
 from auto_balatro.engine.scorer import (
     VANILLA_BLUEPRINT_INCOMPATIBLE,
+    build_representative_hand,
     build_scoring_context,
     fast_reorder_score_probe,
     generate_candidate_plays,
@@ -131,6 +132,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         "round": state.run.round,
         "deck": state.run.deck_name or state.run.deck_key,
         "stake": state.run.stake,
+        "hand_size": state.hand.limit or len(state.hand.cards),
         "hands_left": state.current_round.hands_left,
         "discards_left": state.current_round.discards_left,
         "chips_scored": chips_scored,
@@ -138,6 +140,10 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         "chips_remaining_to_win": chips_remaining,
         "consumable_slots": f"{state.consumables.count}/{state.consumables.limit or 2}",
     }
+    if state.run.used_vouchers:
+        status_block["owned_vouchers"] = state.run.used_vouchers
+    if state.run.active_tags:
+        status_block["active_tags"] = [t.model_dump(exclude_none=True) for t in state.run.active_tags]
     if state.run.last_tarot_planet_key:
         status_block["last_tarot_planet"] = {
             "key": state.run.last_tarot_planet_key,
@@ -220,6 +226,12 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 "expected_score": hl_res.expected_score,
                 "lethal_this_hand": hl_res.allowed and (hl_res.total_score >= chips_remaining),
                 "glass_cards_played": hl_res.glass_cards_played,
+                **({"played_dollars": hl_res.played_dollars} if hl_res.played_dollars != 0 else {}),
+                **(
+                    {"expected_played_dollars": hl_res.expected_played_dollars}
+                    if hl_res.expected_played_dollars != float(hl_res.played_dollars)
+                    else {}
+                ),
                 "rng_notes": hl_res.rng_notes,
             }
             if hl_res.warnings:
@@ -254,6 +266,11 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
             fast_probe = fast_reorder_score_probe(state, played, held, ctx, base_ev=ev_hand)
             potential_score = max(res.total_score, fast_probe)
             effective_blue = min(res.blue_seal_triggers, free_cons_slots)
+            is_lethal_raw = res.total_score >= chips_remaining
+            net_dollars_raw = res.played_dollars + (res.end_of_round_gold_dollars if is_lethal_raw else 0)
+            ev_dollars_raw = round(
+                res.expected_played_dollars + (res.end_of_round_gold_dollars if is_lethal_raw else 0.0), 2
+            )
             candidates.append(
                 {
                     "indices": [c.index for c in played],
@@ -264,26 +281,37 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "mult": res.mult,
                     "exact_score": res.total_score,
                     "expected_score": res.expected_score,
-                    "lethal": res.total_score >= chips_remaining,
+                    "lethal": is_lethal_raw,
                     "glass_cards_played": res.glass_cards_played,
                     "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
-                    "blue_seal_planet_if_lethal": effective_blue if (res.total_score >= chips_remaining) else 0,
+                    **({"played_dollars": res.played_dollars} if res.played_dollars != 0 else {}),
+                    **(
+                        {"expected_played_dollars": res.expected_played_dollars}
+                        if res.expected_played_dollars != float(res.played_dollars)
+                        else {}
+                    ),
+                    "blue_seal_planet_if_lethal": effective_blue if is_lethal_raw else 0,
                     "rng_notes": res.rng_notes,
                     **({"warnings": res.warnings} if res.warnings else {}),
                     "_potential_score": potential_score,
+                    "_played_dollars": res.played_dollars,
+                    "_ev_played_dollars": res.expected_played_dollars,
+                    "_net_dollars": net_dollars_raw,
+                    "_ev_dollars": ev_dollars_raw,
                     "_raw_blue_seals": res.blue_seal_triggers,
                     "_played_objs": played,
                     "_held_objs": held,
                 }
             )
 
-        # Rank by potential score (so reorder-dependent Hanging Chad / Photograph lethal plays rise to the top!)
+        # Rank by potential score, breaking ties by Glass safety and net played+held cash!
         candidates.sort(
             key=lambda x: (
                 x["_potential_score"],
                 x["exact_score"],
                 -x["glass_cards_played"],
-                x["end_of_round_gold_dollars"],
+                x["_net_dollars"],
+                x["_ev_dollars"],
                 -len(x["indices"]),
             ),
             reverse=True,
@@ -293,7 +321,14 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         refine_pool: list[dict[str, Any]] = []
         seen_sigs: set[tuple[Any, ...]] = set()
         for c in candidates:
-            sig = (c["hand_type"], c["_potential_score"], c["exact_score"], c["glass_cards_played"], c["end_of_round_gold_dollars"])
+            sig = (
+                c["hand_type"],
+                c["_potential_score"],
+                c["exact_score"],
+                c["glass_cards_played"],
+                c["_net_dollars"],
+                c["_ev_dollars"],
+            )
             if sig not in seen_sigs:
                 seen_sigs.add(sig)
                 refine_pool.append(c)
@@ -318,6 +353,15 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 c["reordered_lethal"] = h_res.total_score >= chips_remaining
                 c["recommended_hand_order"] = h_perm
                 c["_effective_best"] = h_res.total_score
+                if h_res.played_dollars != 0:
+                    c["played_dollars"] = h_res.played_dollars
+                c["_played_dollars"] = h_res.played_dollars
+                c["_ev_played_dollars"] = h_res.expected_played_dollars
+                is_l = c["reordered_lethal"]
+                c["_net_dollars"] = h_res.played_dollars + (h_res.end_of_round_gold_dollars if is_l else 0)
+                c["_ev_dollars"] = round(
+                    h_res.expected_played_dollars + (h_res.end_of_round_gold_dollars if is_l else 0.0), 2
+                )
             else:
                 c["_effective_best"] = c["exact_score"]
 
@@ -325,13 +369,14 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
             key=lambda x: (
                 x["_effective_best"],
                 -x["glass_cards_played"],
-                x["end_of_round_gold_dollars"],
+                x["_net_dollars"],
+                x["_ev_dollars"],
                 -len(x["indices"]),
             ),
             reverse=True,
         )
 
-        # Value-maximizing lethal line: avoid shattering Glass cards first, then preserve Gold $ & Blue Seals!
+        # Value-maximizing lethal line: avoid shattering Glass cards first, then maximize net cash (played + held) & Blue Seals!
         all_lethal = [
             c for c in candidates if c["lethal"]
         ] + [
@@ -344,18 +389,27 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 all_lethal,
                 key=lambda x: (
                     -x["glass_cards_played"],
-                    x["end_of_round_gold_dollars"],
+                    x["_played_dollars"] + x["end_of_round_gold_dollars"],
+                    x["_ev_played_dollars"] + x["end_of_round_gold_dollars"],
                     x["blue_seal_planet_if_lethal"],
                     -len(x["indices"]),
                     x.get("reordered_score", x["exact_score"]),
                 ),
             )
+            top0_net_cash = top0["_played_dollars"] + top0["end_of_round_gold_dollars"]
+            top0_ev_cash = top0["_ev_played_dollars"] + top0["end_of_round_gold_dollars"]
+            best_net_cash = best_val["_played_dollars"] + best_val["end_of_round_gold_dollars"]
+            best_ev_cash = best_val["_ev_played_dollars"] + best_val["end_of_round_gold_dollars"]
             if (
                 best_val["glass_cards_played"] < top0["glass_cards_played"]
-                or best_val["end_of_round_gold_dollars"] > top0["end_of_round_gold_dollars"]
+                or best_net_cash > top0_net_cash
+                or best_ev_cash > top0_ev_cash + 0.01
                 or best_val["blue_seal_planet_if_lethal"] > top0["blue_seal_planet_if_lethal"]
             ):
                 lethal_value_play = {k: v for k, v in best_val.items() if not k.startswith("_")}
+                lethal_value_play["total_lethal_dollars"] = best_net_cash
+                if abs(best_ev_cash - best_net_cash) > 0.01:
+                    lethal_value_play["expected_total_lethal_dollars"] = round(best_ev_cash, 2)
 
         # Joker & Hand reorder banners on the #1 play
         if refine_pool:
@@ -481,6 +535,25 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         if ds:
             out["deck_summary"] = ds
 
+        # Check Joker ordering right inside SHOP (catches newly bought +Mult Jokers appended right of XMult!)
+        if 2 <= len(state.jokers.cards) <= 6:
+            rep_played, rep_held, _ = build_representative_hand(state)
+            cs_on = True if state.has_joker("j_card_sharp") else None
+            base_shop_res = score_play(state, rep_played, rep_held, card_sharp_active_override=cs_on)
+            shop_joker_opt = suggest_optimal_joker_order(
+                state, rep_played, rep_held, card_sharp_active_override=cs_on
+            )
+            if shop_joker_opt is not None and shop_joker_opt[1].total_score > base_shop_res.total_score:
+                s_perm, s_res = shop_joker_opt
+                out["joker_reorder_opportunity"] = {
+                    "current_best_score": base_shop_res.total_score,
+                    "reordered_score": s_res.total_score,
+                    "score_gain": s_res.total_score - base_shop_res.total_score,
+                    "recommended_joker_order": s_perm,
+                    "recommended_joker_names": [state.jokers.cards[i].name for i in s_perm],
+                    "note": "Estimated on representative primary hand (order Jokers before next blind).",
+                }
+
         jokers_full = state.jokers.limit > 0 and state.jokers.count >= state.jokers.limit
         for sj in state.shop.jokers.cards:
             if sj.key in S_TIER_SHOP_JOKERS or sj.rarity == 4:
@@ -517,21 +590,43 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         boss_choice = state.blinds.choices.get("boss") if isinstance(state.blinds.choices, dict) else None
         if isinstance(boss_choice, dict):
             bkey = str(boss_choice.get("key") or "")
+            boss_target = int(boss_choice.get("chips_target") or 0)
             reroll_hint = " (Boss Reroll available for $10!)" if state.blinds.can_reroll_boss else ""
             active_jkeys = {j.key for j in state.jokers.cards if not j.debuff}
-            if bkey == "bl_plant" and (active_jkeys & FACE_BUILD_JOKERS):
+            hand_limit = state.hand.limit or 8
+
+            def _est_one_hand_score() -> int:
+                rp, rh, _ = build_representative_hand(state)
+                r0 = score_play(state, rp, rh, card_sharp_active_override=False)
+                opt_j = suggest_optimal_joker_order(state, rp, rh, card_sharp_active_override=False)
+                return opt_j[1].total_score if opt_j else r0.total_score
+
+            if bkey == "bl_psychic" and hand_limit < 5:
+                smart_pauses.append(
+                    f"FATAL Boss Blind ahead: The Psychic requires 5 cards, but hand size is only {hand_limit}{reroll_hint}!"
+                )
+            elif bkey == "bl_plant" and (active_jkeys & FACE_BUILD_JOKERS):
                 smart_pauses.append(
                     f"Build-counter Boss Blind ahead: The Plant debuffs all face cards{reroll_hint}."
                 )
+            elif bkey == "bl_eye" and "j_card_sharp" in active_jkeys:
+                est1 = _est_one_hand_score()
+                if boss_target <= 0 or est1 < boss_target:
+                    smart_pauses.append(
+                        f"Build-counter Boss Blind ahead: The Eye disables Card Sharp (no repeat hand types) "
+                        f"and 1-hand estimate ({est1:,}) is below target ({boss_target:,}){reroll_hint}."
+                    )
             elif bkey == "bl_ox" and state.run.dollars >= 15:
                 mp = state.current_round.most_played_poker_hand or "most-played hand"
                 smart_pauses.append(
                     f"Economy-wipe Boss Blind ahead: The Ox sets ${state.run.dollars} to $0 if you play {mp}{reroll_hint}."
                 )
             elif bkey == "bl_needle" and state.blinds.blind_on_deck == "Boss":
-                smart_pauses.append(
-                    f"One-shot Boss Blind on deck: The Needle (1 hand only){reroll_hint}."
-                )
+                est1 = _est_one_hand_score()
+                if boss_target <= 0 or est1 < int(boss_target * 1.5):
+                    smart_pauses.append(
+                        f"One-shot Boss Blind on deck: The Needle (1 hand only; 1-hand estimate {est1:,} vs target {boss_target:,}){reroll_hint}."
+                    )
             elif bkey == "bl_final_leaf" and state.blinds.blind_on_deck == "Boss":
                 smart_pauses.append(
                     f"Finisher Boss on deck: Verdant Leaf (debuffs all cards until 1 Joker is sold){reroll_hint}."

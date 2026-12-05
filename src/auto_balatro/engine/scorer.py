@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auto_balatro.engine.hand_eval import DEFAULT_BASE_HANDS, EvaluatedHand, evaluate_poker_hand
-from auto_balatro.models import CardModel, GameStateModel
+from auto_balatro.models import CardModel, GameStateModel, RANK_ORDER
 
 
 PLANET_KEY_TO_HAND: dict[str, str] = {
@@ -115,6 +115,8 @@ class ScoreResult:
     rng_notes: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     end_of_round_gold_dollars: int = 0
+    played_dollars: int = 0
+    expected_played_dollars: float = 0.0
     blue_seal_triggers: int = 0
     glass_cards_played: int = 0
 
@@ -197,6 +199,8 @@ def _deck_total_enhanced_count(state: GameStateModel) -> int:
 def build_scoring_context(
     state: GameStateModel,
     jokers_override: list[CardModel] | None = None,
+    *,
+    joker_limit_override: int | None = None,
 ) -> ScoringContext:
     jokers = jokers_override if jokers_override is not None else state.jokers.cards
     resolved_jokers = [_resolve_joker_target(jokers, i) for i in range(len(jokers))]
@@ -205,7 +209,8 @@ def build_scoring_context(
     blind = state.blinds.active
     blind_key = blind.key if (blind and not blind.disabled) else ""
 
-    joker_limit = max(state.jokers.limit, len(jokers))
+    raw_limit = joker_limit_override if joker_limit_override is not None else state.jokers.limit
+    joker_limit = max(raw_limit, len(jokers))
     stencil_copies = sum(1 for j in jokers if j.key == "j_stencil")
     stencil_xmult = float(max(1, joker_limit - len(jokers) + stencil_copies))
 
@@ -270,13 +275,19 @@ def score_play(
     *,
     ctx: ScoringContext | None = None,
     ev_hand_override: EvaluatedHand | None = None,
+    joker_limit_override: int | None = None,
+    card_sharp_active_override: bool | None = None,
 ) -> ScoreResult:
     """Deterministically score `played_cards` (left-to-right) with `held_cards` remaining in hand."""
     if not played_cards:
         return ScoreResult(allowed=False, disallow_reason="No cards selected")
 
-    if ctx is None or jokers_override is not None:
-        ctx = build_scoring_context(state, jokers_override=jokers_override)
+    if ctx is None or jokers_override is not None or joker_limit_override is not None:
+        ctx = build_scoring_context(
+            state,
+            jokers_override=jokers_override,
+            joker_limit_override=joker_limit_override,
+        )
 
     jokers = ctx.jokers
     resolved_jokers = ctx.resolved_jokers
@@ -475,6 +486,8 @@ def score_play(
     # PHASE 1: Played Scoring Cards (left-to-right)
     # =========================================================================
     glass_cards_played = 0
+    played_dollars = -len(played_cards) if blind_key == "bl_tooth" else 0
+    ev_played_dollars = float(played_dollars)
     for sc_idx, sc in enumerate(scoring_cards):
         if sc.debuff or sc.hidden:
             continue
@@ -513,6 +526,10 @@ def score_play(
                 card_chips += 50.0
             chips += card_chips
 
+            if sc.seal == "Gold":
+                played_dollars += 3
+                ev_played_dollars += 3.0
+
             if sc_enh == "m_mult":
                 m_add = float(sc.ability.get("mult") or 4.0)
                 mult += m_add
@@ -520,6 +537,10 @@ def score_play(
             elif sc_enh == "m_lucky":
                 p = min(1.0, prob_norm / 5.0)
                 ev_mult += 20.0 * p
+                p_cash = min(1.0, prob_norm / 15.0)
+                ev_played_dollars += 20.0 * p_cash
+                if p_cash >= 1.0:
+                    played_dollars += 20
                 if p >= 1.0:
                     mult += 20.0
                 elif not any(n.startswith("Lucky card") for n in rng_notes):
@@ -543,7 +564,20 @@ def score_play(
                 if rj is None:
                     continue
                 jk = rj.key
-                if jk == "j_greedy_joker" and sc.matches_suit("D", smeared):
+                if jk == "j_rough_gem" and sc.matches_suit("D", smeared):
+                    rg = int(_extra_num(rj, default=1.0))
+                    played_dollars += rg
+                    ev_played_dollars += float(rg)
+                elif jk == "j_ticket" and sc_enh == "m_gold":
+                    gt = int(_extra_num(rj, default=4.0))
+                    played_dollars += gt
+                    ev_played_dollars += float(gt)
+                elif jk == "j_business" and is_face:
+                    p_biz = min(1.0, prob_norm / 2.0)
+                    ev_played_dollars += 2.0 * p_biz
+                    if p_biz >= 1.0:
+                        played_dollars += 2
+                elif jk == "j_greedy_joker" and sc.matches_suit("D", smeared):
                     v = _extra_num(rj, "s_mult", 3.0)
                     mult += v
                     ev_mult += v
@@ -761,10 +795,18 @@ def score_play(
                 xm = _extra_num(rj, default=3.0)
                 mult *= xm
                 ev_mult *= xm
-            elif jk == "j_card_sharp" and h_stats and h_stats.played_this_round > 0:
-                xm = _extra_num(rj, "Xmult", 3.0)
-                mult *= xm
-                ev_mult *= xm
+            elif jk == "j_card_sharp":
+                if card_sharp_active_override is not None:
+                    cs_active = card_sharp_active_override
+                elif state.phase != "SELECTING_HAND":
+                    # Avoid leaking stale `played_this_round` from the previous blind during Shop/Pack/Blind-Select!
+                    cs_active = False
+                else:
+                    cs_active = bool(h_stats and h_stats.played_this_round > 0)
+                if cs_active:
+                    xm = _extra_num(rj, "Xmult", 3.0)
+                    mult *= xm
+                    ev_mult *= xm
             elif jk == "j_blackboard" and all_held_black:
                 xm = _extra_num(rj, default=3.0)
                 mult *= xm
@@ -861,6 +903,8 @@ def score_play(
         rng_notes=rng_notes,
         warnings=warnings,
         end_of_round_gold_dollars=end_gold_dollars,
+        played_dollars=played_dollars,
+        expected_played_dollars=round(ev_played_dollars, 2),
         blue_seal_triggers=blue_seals,
         glass_cards_played=glass_cards_played,
     )
@@ -1060,6 +1104,9 @@ def suggest_optimal_joker_order(
     played_cards: list[CardModel],
     held_cards: list[CardModel],
     jokers_override: list[CardModel] | None = None,
+    *,
+    joker_limit_override: int | None = None,
+    card_sharp_active_override: bool | None = None,
 ) -> tuple[list[int], ScoreResult] | None:
     """Search for a better Joker left-to-right order (exact permutations for <=6 Jokers)."""
     jokers = jokers_override if jokers_override is not None else state.jokers.cards
@@ -1067,7 +1114,11 @@ def suggest_optimal_joker_order(
     if n <= 1 or n > 6:
         return None
 
-    base_ctx = build_scoring_context(state, jokers_override=jokers)
+    base_ctx = build_scoring_context(
+        state,
+        jokers_override=jokers,
+        joker_limit_override=joker_limit_override,
+    )
     ev_hand = evaluate_poker_hand(
         played_cards,
         four_fingers=base_ctx.four_fingers,
@@ -1075,7 +1126,14 @@ def suggest_optimal_joker_order(
         smeared=base_ctx.smeared,
         splash=base_ctx.splash,
     )
-    current_res = score_play(state, played_cards, held_cards, ctx=base_ctx, ev_hand_override=ev_hand)
+    current_res = score_play(
+        state,
+        played_cards,
+        held_cards,
+        ctx=base_ctx,
+        ev_hand_override=ev_hand,
+        card_sharp_active_override=card_sharp_active_override,
+    )
     best_score = current_res.total_score
     best_perm: tuple[int, ...] | None = None
     best_res = current_res
@@ -1116,7 +1174,14 @@ def suggest_optimal_joker_order(
             skips=base_ctx.skips,
             stencil_xmult=base_ctx.stencil_xmult,
         )
-        res = score_play(state, played_cards, held_cards, ctx=cand_ctx, ev_hand_override=ev_hand)
+        res = score_play(
+            state,
+            played_cards,
+            held_cards,
+            ctx=cand_ctx,
+            ev_hand_override=ev_hand,
+            card_sharp_active_override=card_sharp_active_override,
+        )
         if res.total_score > best_score:
             best_score = res.total_score
             best_perm = perm
@@ -1125,6 +1190,76 @@ def suggest_optimal_joker_order(
     if best_perm is not None and list(best_perm) != list(range(n)):
         return list(best_perm), best_res
     return None
+
+
+def build_representative_hand(state: GameStateModel) -> tuple[list[CardModel], list[CardModel], str]:
+    """Synthesize a representative played + held hand during SHOP / PACK / BLIND_SELECT from the player's build."""
+    primary = "Pair"
+    if state.poker_hands:
+        best_h = max(
+            ((k, v) for k, v in state.poker_hands.items() if v.visible),
+            key=lambda kv: (kv[1].level, kv[1].played),
+            default=("Pair", None),
+        )
+        primary = best_h[0]
+
+    top_suit = "S"
+    top_rank = "K"
+    held: list[CardModel] = []
+    if state.full_deck_summary:
+        ds = state.full_deck_summary
+        if ds.suit_counts:
+            top_suit = max(ds.suit_counts.items(), key=lambda kv: kv[1])[0]
+        if ds.rank_counts:
+            top_rank = max(ds.rank_counts.items(), key=lambda kv: (kv[1], RANK_ORDER.get(kv[0], 0)))[0]
+        steel_n = ds.enhancement_counts.get("m_steel", 0)
+        for i in range(min(2, steel_n)):
+            held.append(
+                CardModel(
+                    index=10 + i,
+                    key="m_steel",
+                    set="Enhanced",
+                    rank=top_rank,
+                    suit=top_suit,
+                    rank_id=RANK_ORDER.get(top_rank, 10),
+                    enhancement="m_steel",
+                )
+            )
+
+    def _mk(i: int, r: str, s: str) -> CardModel:
+        return CardModel(index=i, key="c_base", set="Default", rank=r, suit=s, rank_id=RANK_ORDER[r])
+
+    other_suits = [s for s in ("S", "H", "D", "C") if s != top_suit]
+    if primary == "High Card":
+        played = [_mk(0, top_rank, top_suit)]
+    elif primary == "Pair":
+        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0])]
+    elif primary == "Two Pair":
+        r2 = "Q" if top_rank != "Q" else "J"
+        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, r2, top_suit), _mk(3, r2, other_suits[0])]
+    elif primary == "Three of a Kind":
+        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, top_rank, other_suits[1])]
+    elif primary == "Straight":
+        played = [_mk(0, "A", top_suit), _mk(1, "K", other_suits[0]), _mk(2, "Q", top_suit), _mk(3, "J", other_suits[1]), _mk(4, "T", other_suits[2])]
+    elif primary == "Flush":
+        played = [_mk(0, "A", top_suit), _mk(1, "K", top_suit), _mk(2, "Q", top_suit), _mk(3, "9", top_suit), _mk(4, "7", top_suit)]
+    elif primary == "Full House":
+        r2 = "Q" if top_rank != "Q" else "J"
+        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, top_rank, other_suits[1]), _mk(3, r2, top_suit), _mk(4, r2, other_suits[0])]
+    elif primary == "Four of a Kind":
+        played = [_mk(0, top_rank, "S"), _mk(1, top_rank, "H"), _mk(2, top_rank, "D"), _mk(3, top_rank, "C")]
+    elif primary == "Straight Flush":
+        played = [_mk(0, "A", top_suit), _mk(1, "K", top_suit), _mk(2, "Q", top_suit), _mk(3, "J", top_suit), _mk(4, "T", top_suit)]
+    elif primary == "Five of a Kind":
+        played = [_mk(i, top_rank, ("S", "H", "D", "C", top_suit)[i]) for i in range(5)]
+    elif primary == "Flush House":
+        r2 = "Q" if top_rank != "Q" else "J"
+        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, top_suit), _mk(2, top_rank, top_suit), _mk(3, r2, top_suit), _mk(4, r2, top_suit)]
+    else:  # Flush Five
+        played = [_mk(i, top_rank, top_suit) for i in range(5)]
+
+    note = f"Auto-synthesized representative '{primary}' hand (plus {len(held)} held Steel card(s) from deck) because G.hand is empty in {state.phase}."
+    return played, held, note
 
 
 def _order_held_cards_optimal(cur_held: list[CardModel]) -> list[CardModel]:

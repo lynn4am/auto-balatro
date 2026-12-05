@@ -34,7 +34,7 @@ def _is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> 
         return False
     if c.enhancement in ("m_steel", "m_gold", "m_glass"):
         return True
-    if c.seal in ("Blue", "Red"):
+    if c.seal in ("Blue", "Red", "Gold"):
         return True
     if c.edition == "polychrome":
         return True
@@ -64,6 +64,8 @@ def _select_safe_discards(
     """
     has_mail = state.has_joker("j_mail") and state.current_round.mail_rank
     has_castle = state.has_joker("j_castle") and state.current_round.castle_suit
+    has_blackboard = state.has_joker("j_blackboard")
+    smeared = state.has_joker("j_smeared")
 
     safe = [
         c
@@ -71,16 +73,20 @@ def _select_safe_discards(
         if not c.forced_selection and not _is_value_hold_card(c, has_baron, has_shoot_moon)
     ]
 
-    def _priority(c: CardModel) -> tuple[int, int, int]:
+    def _is_bb_blocker(c: CardModel) -> bool:
+        return c.is_stone or not (c.matches_suit("S", smeared) or c.matches_suit("C", smeared))
+
+    def _priority(c: CardModel) -> tuple[int, int, int, int]:
+        bb_pref = (0 if _is_bb_blocker(c) else 1) if has_blackboard else 0
         if c.seal == "Purple" and not c.debuff and free_cons_slots > 0:
-            return (0, c.effective_rank_id(), c.index)
+            return (0, bb_pref, c.effective_rank_id(), c.index)
         if has_mail and c.rank == state.current_round.mail_rank and not c.debuff:
-            return (1, c.effective_rank_id(), c.index)
+            return (1, bb_pref, c.effective_rank_id(), c.index)
         if has_castle and state.current_round.castle_suit and c.matches_suit(state.current_round.castle_suit) and not c.debuff:
-            return (1, c.effective_rank_id(), c.index)
+            return (1, bb_pref, c.effective_rank_id(), c.index)
         if not c.enhancement and not c.edition and not c.seal:
-            return (2, c.effective_rank_id(), c.index)
-        return (3, c.effective_rank_id(), c.index)
+            return (2, bb_pref, c.effective_rank_id(), c.index)
+        return (3, bb_pref, c.effective_rank_id(), c.index)
 
     safe.sort(key=_priority)
     return safe[:max_draws]
@@ -97,7 +103,27 @@ def _joker_discard_alerts(state: GameStateModel) -> list[str]:
             continue
         jk = j.key
         if jk == "j_trading" and cr.discards_used == 0:
-            alerts.append("Trading Card (first discard): discard exactly 1 junk card to destroy it & earn +$3.")
+            free_cons = max(0, (state.consumables.limit or 2) - state.consumables.count)
+            pick = _select_safe_discards(
+                hand,
+                1,
+                state,
+                has_baron=state.has_joker("j_baron"),
+                has_shoot_moon=state.has_joker("j_shoot_the_moon"),
+                free_cons_slots=free_cons,
+            )
+            if pick:
+                c0 = pick[0]
+                bb_note = ""
+                if state.has_joker("j_blackboard"):
+                    sm = state.has_joker("j_smeared")
+                    if c0.is_stone or not (c0.matches_suit("S", sm) or c0.matches_suit("C", sm)):
+                        bb_note = " (also clears non-black card for Blackboard)"
+                alerts.append(
+                    f"Trading Card (first discard): discard {c0.short_label()} alone to destroy it & earn +$3{bb_note}."
+                )
+            else:
+                alerts.append("Trading Card (first discard): discard exactly 1 junk card to destroy it & earn +$3.")
         elif jk == "j_burnt" and cr.discards_used == 0:
             alerts.append("Burnt Joker (first discard): discarding your main poker hand upgrades its level by +1.")
         elif jk == "j_mail" and cr.mail_rank:
@@ -136,6 +162,7 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
         "blue_seal": sum(1 for c in deck if c.seal == "Blue"),
         "purple_seal": sum(1 for c in deck if c.seal == "Purple"),
         "red_seal": sum(1 for c in deck if c.seal == "Red"),
+        "gold_seal": sum(1 for c in deck if c.seal == "Gold"),
     }
     special_in_deck = {k: v for k, v in special_in_deck.items() if v > 0}
 
@@ -201,12 +228,17 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
             fishing_targets.append(("Glass", special_in_deck["glass"]))
         if special_in_deck.get("purple_seal", 0) > 0 and free_cons_slots > 0:
             fishing_targets.append(("Purple Seal", special_in_deck["purple_seal"]))
+        if special_in_deck.get("gold_seal", 0) > 0:
+            fishing_targets.append(("Gold Seal", special_in_deck["gold_seal"]))
+        if low_hand_build and special_in_deck.get("gold", 0) > 0:
+            fishing_targets.append(("Gold", special_in_deck["gold"]))
 
         key_deck_count = sum(
             1
             for dc in deck
             if dc.enhancement in ("m_steel", "m_glass")
-            or dc.seal == "Blue"
+            or (low_hand_build and dc.enhancement == "m_gold")
+            or dc.seal in ("Blue", "Gold")
             or (dc.seal == "Purple" and free_cons_slots > 0)
             or (has_baron and dc.effective_rank_id() == 13)
             or (has_shoot_moon and dc.effective_rank_id() == 12)

@@ -187,6 +187,12 @@ class ActiveBlindModel(BaseModel):
     effect_text: str = ""
 
 
+class ActiveTagModel(BaseModel):
+    key: str = ""
+    name: str = ""
+    orbital_hand: str | None = None
+
+
 class RunInfoModel(BaseModel):
     ante: int = 1
     round: int = 1
@@ -208,6 +214,7 @@ class RunInfoModel(BaseModel):
     last_tarot_planet_key: str | None = None
     last_tarot_planet_name: str | None = None
     used_vouchers: list[str] = Field(default_factory=list)
+    active_tags: list[ActiveTagModel] = Field(default_factory=list)
     consumeable_usage_total: dict[str, int] = Field(default_factory=dict)
 
 

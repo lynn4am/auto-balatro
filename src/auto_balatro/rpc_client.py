@@ -19,7 +19,7 @@ class BalatroRPCError(RuntimeError):
 
 
 class BalatroBridgeClient:
-    def __init__(self, config: AutoBalatroConfig | None = None, timeout: float = 20.0) -> None:
+    def __init__(self, config: AutoBalatroConfig | None = None, timeout: float = 30.0) -> None:
         self.config = config or load_config()
         self.timeout = timeout
         self._req_id = 0

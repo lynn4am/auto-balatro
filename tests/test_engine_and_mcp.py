@@ -14,6 +14,7 @@ from auto_balatro.engine.scorer import score_play, suggest_optimal_hand_order, s
 import auto_balatro.mcp_server as mcp_mod
 from auto_balatro.models import (
     ActiveBlindModel,
+    ActiveTagModel,
     BlindsContainerModel,
     CardAreaModel,
     CardModel,
@@ -932,3 +933,238 @@ def test_cross_platform_lovely_config_and_asset_specs():
     assert default_lovely_path(Path("/opt/balatro/Balatro"), "Linux").name == "liblovely.so"
     assert "Mods" in str(default_mods_dir("Windows"))
     assert "Mods" in str(default_mods_dir("Linux"))
+
+
+@pytest.mark.asyncio
+async def test_shop_card_sharp_no_stale_leak_and_stencil_negative_slot_math(monkeypatch):
+    # SHOP phase: previous round left High Card `played_this_round=3`, Flush `played_this_round=0`.
+    # Jokers: 2/4 slots occupied by [Card Sharp, Joker Stencil] -> Stencil has 4 - 2 + 1 = X3.
+    # Shop offers a Negative Joker (+10 mult) -> adding it yields 3/5 slots -> Stencil MUST stay X3 (NOT drop to X2)!
+    shop_state = GameStateModel(
+        bridge_schema_version=5,
+        phase="SHOP",
+        stage="RUN",
+        ready_for_input=True,
+        poker_hands={
+            "High Card": PokerHandStats(level=5, chips=45, mult=5, played=20, played_this_round=3),
+            "Flush": PokerHandStats(level=5, chips=95, mult=12, played=2, played_this_round=0),
+        },
+        jokers=CardAreaModel(
+            count=2,
+            limit=4,
+            cards=[
+                make_joker(0, "j_card_sharp", "Card Sharp", rarity=2, ability={"extra": {"Xmult": 3}}),
+                make_joker(1, "j_stencil", "Joker Stencil", rarity=2),
+            ],
+        ),
+        shop=ShopModel(
+            jokers=CardAreaModel(
+                count=1,
+                limit=2,
+                cards=[
+                    make_joker(0, "j_joker", "Negative Joker", edition="negative", rarity=1, ability={"mult": 10})
+                ],
+            )
+        ),
+    )
+
+    class FakeShopClient(BalatroBridgeClient):
+        async def get_state(self, include_hidden: bool = False) -> GameStateModel:
+            return shop_state
+
+    monkeypatch.setattr(mcp_mod, "_client", FakeShopClient(AutoBalatroConfig()))
+
+    # 1. Baseline simulation in SHOP: stale `played_this_round=3` MUST NOT trigger Card Sharp!
+    sim_base = await mcp_mod.balatro_simulate_play(synthetic_hand=["AS"])
+    assert sim_base["ok"] is True
+    # High Card Lv.5: (45+11)=56 chips; mult = 5 * 3 (Stencil X3, NO Card Sharp!) = 15 => 840
+    assert sim_base["exact_score"] == 840
+    # And Card Sharp repeat score is automatically reported alongside (840 * 3 = 2520)!
+    assert sim_base["card_sharp_repeat_score"] == 2520
+
+    # 2. Hypothetical purchase of Negative Joker (+10 Mult): virtual limit 4->5, count 2->3 -> Stencil STAYS X3!
+    # Optimal order [Negative Joker (+10 -> 15), Stencil (*3 -> 45)]: 56 * 45 = 2520!
+    sim_neg = await mcp_mod.balatro_simulate_play(synthetic_hand=["AS"], hypothetical_shop_joker_index=0)
+    assert sim_neg["ok"] is True
+    assert sim_neg["swap_comparison"]["simulated_optimal_score"] == 2520
+    assert sim_neg["swap_comparison"]["baseline_optimal_score"] == 840
+
+    # 3. Pure-sell simulation (replace_joker_index=0 sells Card Sharp -> 1/4 slots -> Stencil jumps to X4!)
+    sim_sell = await mcp_mod.balatro_simulate_play(synthetic_hand=["AS"], replace_joker_index=0)
+    assert sim_sell["ok"] is True
+    # 56 * (5 * 4) = 1120 > 840!
+    assert sim_sell["exact_score"] == 1120
+    assert sim_sell["swap_comparison"]["added_joker"] is None
+    assert sim_sell["swap_comparison"]["replaced_joker"] == "Card Sharp"
+
+
+def test_played_economy_gold_seal_business_tooth_and_value_lethal():
+    # Equal-score High Card tie: K♣(GoldSeal) (+3$ + 1$ Business EV) vs plain T♠ ($0)
+    # Plus held Gold Card (+3$ on lethal) -> lethal value play should choose [K♣(GoldSeal)]!
+    hand = [
+        make_card(0, "T", "S"),
+        make_card(1, "K", "C", seal="Gold"),
+        make_card(2, "5", "H", enhancement="m_gold"),
+    ]
+    jokers = [make_joker(0, "j_business", "Business Card", ability={"extra": 2})]
+    state = GameStateModel(
+        bridge_schema_version=5,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_small", name="Small Blind", chips_target=100)),
+        poker_hands={"High Card": PokerHandStats(level=10, chips=100, mult=10)},
+        hand=CardAreaModel(count=3, limit=8, highlighted_limit=5, cards=hand),
+        jokers=CardAreaModel(count=1, limit=5, cards=jokers),
+    )
+    ctx = build_advice_context(state, top_k=3)
+    # K♣(GoldSeal) and T♠ both score (100+10)*10 = 1100, but K♣(GoldSeal) earns +$3 deterministic + $1 EV -> #1!
+    assert ctx["top_plays"][0]["indices"] == [1]
+    assert ctx["top_plays"][0]["played_dollars"] == 3
+    assert ctx["top_plays"][0]["expected_played_dollars"] == 4.0
+
+    # Verify The Tooth deducts -$1 per played card
+    st_tooth = state.model_copy(
+        update={
+            "blinds": BlindsContainerModel(active=ActiveBlindModel(key="bl_tooth", name="The Tooth", boss=True, chips_target=100))
+        }
+    )
+    res_1 = score_play(st_tooth, [hand[0]], [hand[1], hand[2]])
+    res_2_plain = score_play(st_tooth, [hand[0], hand[2]], [hand[1]])
+    res_3_with_gold_seal = score_play(st_tooth, hand, [])
+    assert res_1.played_dollars == -1
+    assert res_2_plain.played_dollars == -2
+    # Playing 3 cards (-$3 Tooth) where K♣(GoldSeal) scores (+$3) nets $0 (+ $1 Business Card EV)!
+    assert res_3_with_gold_seal.played_dollars == 0
+    assert res_3_with_gold_seal.expected_played_dollars == 1.0
+
+
+def test_status_visibility_shop_reorder_and_smart_pause_refinements():
+    # 1. SHOP visibility: hand_size, owned_vouchers, active_tags + Shop joker_reorder_opportunity!
+    shop_st = GameStateModel(
+        bridge_schema_version=5,
+        phase="SHOP",
+        stage="RUN",
+        ready_for_input=True,
+        run=RunInfoModel(
+            dollars=30,
+            used_vouchers=["v_clearance_sale", "v_overstock_norm"],
+            active_tags=[
+                ActiveTagModel(key="tag_double", name="Double Tag"),
+                ActiveTagModel(key="tag_negative", name="Negative Tag"),
+            ],
+        ),
+        hand=CardAreaModel(count=0, limit=5, cards=[]),
+        jokers=CardAreaModel(
+            count=2,
+            limit=5,
+            cards=[
+                make_joker(0, "j_card_sharp", "Card Sharp", rarity=2, ability={"extra": {"Xmult": 3}}),
+                make_joker(1, "j_joker", "Joker", rarity=1, ability={"mult": 15}),
+            ],
+        ),
+        shop=ShopModel(),
+    )
+    ctx_shop = build_advice_context(shop_st)
+    assert ctx_shop["status"]["hand_size"] == 5
+    assert ctx_shop["status"]["owned_vouchers"] == ["v_clearance_sale", "v_overstock_norm"]
+    assert len(ctx_shop["status"]["active_tags"]) == 2
+    assert ctx_shop["joker_reorder_opportunity"]["recommended_joker_order"] == [1, 0]
+
+    # 2. BLIND_SELECT: The Psychic with hand_size=4 -> FATAL pause!
+    st_psychic = GameStateModel(
+        bridge_schema_version=5,
+        phase="BLIND_SELECT",
+        stage="RUN",
+        hand=CardAreaModel(count=0, limit=4, cards=[]),
+        blinds=BlindsContainerModel(
+            blind_on_deck="Small",
+            can_reroll_boss=True,
+            choices={"boss": {"key": "bl_psychic", "name": "The Psychic", "chips_target": 5000}},
+        ),
+    )
+    ctx_psy = build_advice_context(st_psychic)
+    assert any("FATAL" in p and "The Psychic" in p for p in ctx_psy.get("smart_pause_triggers", []))
+
+    # 3. BLIND_SELECT: The Needle with 7x overkill damage -> NO false pause!
+    st_needle_easy = GameStateModel(
+        bridge_schema_version=5,
+        phase="BLIND_SELECT",
+        stage="RUN",
+        poker_hands={"High Card": PokerHandStats(level=20, chips=250, mult=25, played=30)},
+        jokers=CardAreaModel(count=1, limit=5, cards=[make_joker(0, "j_duo", "The Duo", ability={"x_mult": 2.0})]),
+        blinds=BlindsContainerModel(
+            blind_on_deck="Boss",
+            choices={"boss": {"key": "bl_needle", "name": "The Needle", "chips_target": 2000}},
+        ),
+    )
+    ctx_ne = build_advice_context(st_needle_easy)
+    assert "smart_pause_triggers" not in ctx_ne
+
+    # 4. BLIND_SELECT: The Eye + Card Sharp when 1-hand estimate < target -> DOES pause!
+    st_eye_cs = GameStateModel(
+        bridge_schema_version=5,
+        phase="BLIND_SELECT",
+        stage="RUN",
+        poker_hands={"High Card": PokerHandStats(level=5, chips=45, mult=5, played=20)},
+        jokers=CardAreaModel(
+            count=1,
+            limit=5,
+            cards=[make_joker(0, "j_card_sharp", "Card Sharp", rarity=2, ability={"extra": {"Xmult": 3}})],
+        ),
+        blinds=BlindsContainerModel(
+            blind_on_deck="Boss",
+            choices={"boss": {"key": "bl_eye", "name": "The Eye", "chips_target": 5000}},
+        ),
+    )
+    ctx_eye = build_advice_context(st_eye_cs)
+    assert any("The Eye disables Card Sharp" in p for p in ctx_eye.get("smart_pause_triggers", []))
+
+
+def test_blackboard_trading_card_discard_synergy_and_gold_seal_fishing():
+    # Hand has lower-rank Black junk (2♠) AND higher-rank Red junk (6♥) + Gold Seal K♦ (protected!)
+    hand = [
+        make_card(0, "2", "S"),
+        make_card(1, "6", "H"),
+        make_card(2, "K", "D", seal="Gold"),
+        make_card(3, "9", "C"),
+    ]
+    deck = [make_card(0, "A", "S", seal="Gold")] + [make_card(i + 1, "5", "C") for i in range(5)]
+    jokers = [
+        make_joker(0, "j_blackboard", "Blackboard", ability={"extra": 3}),
+        make_joker(1, "j_trading", "Trading Card", ability={"extra": 3}),
+    ]
+    state = GameStateModel(
+        bridge_schema_version=5,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        current_round=CurrentRoundModel(discards_left=3, discards_used=0),
+        hand=CardAreaModel(count=4, limit=8, highlighted_limit=5, cards=hand),
+        deck_remaining=CardAreaModel(count=len(deck), cards=deck),
+        jokers=CardAreaModel(count=2, limit=5, cards=jokers),
+    )
+    outs = compute_discard_outs(state)
+    assert outs["special_cards_in_deck"]["gold_seal"] == 1
+    # Trading Card alert must pick [1:6♥] (Red card for Blackboard!) ahead of [0:2♠], and NEVER Gold Seal [2:K♦]!
+    tc_alert = [a for a in outs["joker_discard_alerts"] if "Trading Card" in a][0]
+    assert "[1:6♥]" in tc_alert and "Blackboard" in tc_alert
+    for plan in outs["plans"]:
+        assert 2 not in plan["suggested_discard_indices"]
+
+
+@pytest.mark.asyncio
+async def test_execute_action_propagates_timeout_settled_false(monkeypatch):
+    fake_state = GameStateModel(bridge_schema_version=5, phase="NEW_ROUND", stage="RUN", ready_for_input=False)
+
+    class FakeTimeoutClient(BalatroBridgeClient):
+        async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"settled": False, "warning": "Action timed out waiting for animation settlement"}
+
+        async def get_state(self, include_hidden: bool = False) -> GameStateModel:
+            return fake_state
+
+    monkeypatch.setattr(mcp_mod, "_client", FakeTimeoutClient(AutoBalatroConfig()))
+    res = await mcp_mod.balatro_execute_action(action="select_blind")
+    assert res["ok"] is True
+    assert res["action_settled"] is False
+    assert "timed out" in res["bridge_warning"]

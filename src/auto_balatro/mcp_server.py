@@ -11,12 +11,12 @@ from mcp.types import ToolAnnotations
 
 from auto_balatro.audit import compute_play_prediction, evaluate_play_audit
 from auto_balatro.engine.advisor import build_advice_context
-from auto_balatro.engine.scorer import score_play, suggest_optimal_joker_order
+from auto_balatro.engine.scorer import build_representative_hand, score_play, suggest_optimal_joker_order
 from auto_balatro.models import CardModel, GameStateModel, RANK_ORDER
 from auto_balatro.rpc_client import BalatroBridgeClient, BalatroRPCError
 
 
-EXPECTED_BRIDGE_SCHEMA_VERSION = 4
+EXPECTED_BRIDGE_SCHEMA_VERSION = 5
 _PKG_DIR = Path(__file__).resolve().parent
 
 
@@ -115,79 +115,6 @@ def _parse_synthetic_card(spec: str, idx: int) -> CardModel:
     )
 
 
-def _build_representative_hand(state: GameStateModel) -> tuple[list[CardModel], list[CardModel], str]:
-    """Synthesize a representative played + held hand during SHOP / PACK phases from the player's build."""
-    # Pick player's primary hand type by (level, played)
-    primary = "Pair"
-    if state.poker_hands:
-        best_h = max(
-            ((k, v) for k, v in state.poker_hands.items() if v.visible),
-            key=lambda kv: (kv[1].level, kv[1].played),
-            default=("Pair", None),
-        )
-        primary = best_h[0]
-
-    # Pick dominant suit and rank from full_deck_summary if available
-    top_suit = "S"
-    top_rank = "K"
-    held: list[CardModel] = []
-    if state.full_deck_summary:
-        ds = state.full_deck_summary
-        if ds.suit_counts:
-            top_suit = max(ds.suit_counts.items(), key=lambda kv: kv[1])[0]
-        if ds.rank_counts:
-            top_rank = max(ds.rank_counts.items(), key=lambda kv: (kv[1], RANK_ORDER.get(kv[0], 0)))[0]
-        # Sample up to 2 typical held Steel/Baron cards from the real deck so Steel/Mime/Baron synergies register
-        steel_n = ds.enhancement_counts.get("m_steel", 0)
-        for i in range(min(2, steel_n)):
-            held.append(
-                CardModel(
-                    index=10 + i,
-                    key="m_steel",
-                    set="Enhanced",
-                    rank=top_rank,
-                    suit=top_suit,
-                    rank_id=RANK_ORDER.get(top_rank, 10),
-                    enhancement="m_steel",
-                )
-            )
-
-    def _mk(i: int, r: str, s: str) -> CardModel:
-        return CardModel(index=i, key="c_base", set="Default", rank=r, suit=s, rank_id=RANK_ORDER[r])
-
-    other_suits = [s for s in ("S", "H", "D", "C") if s != top_suit]
-    if primary == "High Card":
-        played = [_mk(0, top_rank, top_suit)]
-    elif primary == "Pair":
-        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0])]
-    elif primary == "Two Pair":
-        r2 = "Q" if top_rank != "Q" else "J"
-        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, r2, top_suit), _mk(3, r2, other_suits[0])]
-    elif primary == "Three of a Kind":
-        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, top_rank, other_suits[1])]
-    elif primary == "Straight":
-        played = [_mk(0, "A", top_suit), _mk(1, "K", other_suits[0]), _mk(2, "Q", top_suit), _mk(3, "J", other_suits[1]), _mk(4, "T", other_suits[2])]
-    elif primary == "Flush":
-        played = [_mk(0, "A", top_suit), _mk(1, "K", top_suit), _mk(2, "Q", top_suit), _mk(3, "9", top_suit), _mk(4, "7", top_suit)]
-    elif primary == "Full House":
-        r2 = "Q" if top_rank != "Q" else "J"
-        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, other_suits[0]), _mk(2, top_rank, other_suits[1]), _mk(3, r2, top_suit), _mk(4, r2, other_suits[0])]
-    elif primary == "Four of a Kind":
-        played = [_mk(0, top_rank, "S"), _mk(1, top_rank, "H"), _mk(2, top_rank, "D"), _mk(3, top_rank, "C")]
-    elif primary == "Straight Flush":
-        played = [_mk(0, "A", top_suit), _mk(1, "K", top_suit), _mk(2, "Q", top_suit), _mk(3, "J", top_suit), _mk(4, "T", top_suit)]
-    elif primary == "Five of a Kind":
-        played = [_mk(i, top_rank, ("S", "H", "D", "C", top_suit)[i]) for i in range(5)]
-    elif primary == "Flush House":
-        r2 = "Q" if top_rank != "Q" else "J"
-        played = [_mk(0, top_rank, top_suit), _mk(1, top_rank, top_suit), _mk(2, top_rank, top_suit), _mk(3, r2, top_suit), _mk(4, r2, top_suit)]
-    else:  # Flush Five
-        played = [_mk(i, top_rank, top_suit) for i in range(5)]
-
-    note = f"Auto-synthesized representative '{primary}' hand (plus {len(held)} held Steel card(s) from deck) because G.hand is empty in {state.phase}."
-    return played, held, note
-
-
 @mcp.tool(
     name="balatro_get_advice_context",
     title="Get Balatro Live State & Pre-Computed Tactical Analysis",
@@ -235,16 +162,23 @@ async def balatro_simulate_play(
     replace_joker_index: int | None = None,
     synthetic_hand: list[str] | None = None,
     synthetic_held: list[str] | None = None,
+    assume_repeat_hand: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically simulate playing a hand or compare a Shop/Buffoon-Pack Joker swap.
+    """Deterministically simulate playing a hand, swapping a Shop/Pack Joker, or selling a Joker.
 
     - In SELECTING_HAND: pass `hand_indices` (0-based left-to-right).
-    - In SHOP / BUFFOON_PACK (when `G.hand` is empty): omit `hand_indices` to auto-generate a
-      representative hand from your primary upgraded poker hand & deck, OR pass `synthetic_hand`
+    - In SHOP / BUFFOON_PACK / BLIND_SELECT (when `G.hand` is empty): omit `hand_indices` to auto-generate
+      a representative hand from your primary upgraded poker hand & deck, OR pass `synthetic_hand`
       (e.g. `["KS(glass)", "KH(glass)"]`) and optional `synthetic_held` (e.g. `["KC(steel)"]`).
-    - Pass `hypothetical_shop_joker_index` or `hypothetical_pack_joker_index`, optionally combined
-      with `replace_joker_index` (sell slot A, buy candidate B), to get an exact Before vs. After
-      score comparison including optimal Blueprint/Baseball/Steel Joker reordering!
+    - Swap or pure-sell simulation:
+      - Pass `hypothetical_shop_joker_index` or `hypothetical_pack_joker_index`, optionally combined with
+        `replace_joker_index`, to compare buying/replacing a Joker (automatically adjusts virtual Joker slots
+        for Negative-edition Jokers so `Joker Stencil` stays exact!).
+      - Pass ONLY `replace_joker_index` (without any `hypothetical_*` index) to simulate purely selling that
+        Joker — ideal for checking `Joker Stencil` (+1X per empty slot) or `Verdant Leaf`!
+    - Outside SELECTING_HAND, `Card Sharp` defaults to first-hand scoring (`assume_repeat_hand=False`) so
+      stale `played_this_round` from the previous blind never skews comparisons, and automatically reports
+      `card_sharp_repeat_score` alongside when `Card Sharp` is present.
     """
     try:
         state = await _client.get_state(include_hidden=False)
@@ -273,7 +207,7 @@ async def balatro_simulate_play(
         played_ids = {id(c) for c in played}
         held = [c for c in state.hand.cards if id(c) not in played_ids]
     else:
-        played, held, hand_note = _build_representative_hand(state)
+        played, held, hand_note = build_representative_hand(state)
 
     base_jokers = list(state.jokers.cards)
     jokers = list(base_jokers)
@@ -294,11 +228,13 @@ async def balatro_simulate_play(
             return {"ok": False, "error": f"Invalid pack joker index: {hypothetical_pack_joker_index}"}
         candidate_joker = matched[0]
 
+    replaced_joker: CardModel | None = None
     replaced_name: str | None = None
     if replace_joker_index is not None:
         if not (0 <= replace_joker_index < len(jokers)):
             return {"ok": False, "error": f"Invalid replace_joker_index: {replace_joker_index}"}
-        replaced_name = jokers[replace_joker_index].name
+        replaced_joker = jokers[replace_joker_index]
+        replaced_name = replaced_joker.name
         if candidate_joker is not None:
             jokers[replace_joker_index] = candidate_joker
         else:
@@ -306,13 +242,39 @@ async def balatro_simulate_play(
     elif candidate_joker is not None:
         jokers.append(candidate_joker)
 
+    # Adjust virtual Joker slot limit for Negative-edition additions/removals (keeps Joker Stencil exact!)
+    limit_delta = (1 if (candidate_joker is not None and candidate_joker.edition == "negative") else 0) - (
+        1 if (replaced_joker is not None and replaced_joker.edition == "negative") else 0
+    )
+    sim_joker_limit = max(0, state.jokers.limit + limit_delta)
+
     if joker_order is not None:
         if sorted(joker_order) != list(range(len(jokers))):
             return {"ok": False, "error": f"`joker_order` must be a permutation of 0..{len(jokers) - 1}"}
         jokers = [jokers[i] for i in joker_order]
 
-    res = score_play(state, played, held, jokers_override=jokers)
-    opt = suggest_optimal_joker_order(state, played, held, jokers_override=jokers) if joker_order is None else None
+    cs_override: bool | None = assume_repeat_hand if state.phase != "SELECTING_HAND" else None
+
+    res = score_play(
+        state,
+        played,
+        held,
+        jokers_override=jokers,
+        joker_limit_override=sim_joker_limit,
+        card_sharp_active_override=cs_override,
+    )
+    opt = (
+        suggest_optimal_joker_order(
+            state,
+            played,
+            held,
+            jokers_override=jokers,
+            joker_limit_override=sim_joker_limit,
+            card_sharp_active_override=cs_override,
+        )
+        if joker_order is None
+        else None
+    )
 
     out: dict[str, Any] = {
         "ok": True,
@@ -329,8 +291,41 @@ async def balatro_simulate_play(
         "rng_notes": res.rng_notes,
         "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
     }
+    if res.played_dollars != 0:
+        out["played_dollars"] = res.played_dollars
+    if res.expected_played_dollars != float(res.played_dollars):
+        out["expected_played_dollars"] = res.expected_played_dollars
+    if res.warnings:
+        out["warnings"] = res.warnings
     if hand_note:
         out["hand_note"] = hand_note
+
+    # When simulating outside combat with Card Sharp, automatically report repeat-hand score alongside first-hand score!
+    has_card_sharp = any((not j.debuff and not j.hidden and j.key == "j_card_sharp") for j in jokers)
+    if has_card_sharp and state.phase != "SELECTING_HAND" and not assume_repeat_hand:
+        rep_res = score_play(
+            state,
+            played,
+            held,
+            jokers_override=jokers,
+            joker_limit_override=sim_joker_limit,
+            card_sharp_active_override=True,
+        )
+        rep_opt = (
+            suggest_optimal_joker_order(
+                state,
+                played,
+                held,
+                jokers_override=jokers,
+                joker_limit_override=sim_joker_limit,
+                card_sharp_active_override=True,
+            )
+            if joker_order is None
+            else None
+        )
+        out["card_sharp_repeat_score"] = rep_res.total_score
+        if rep_opt is not None:
+            out["card_sharp_repeat_optimal_score"] = rep_opt[1].total_score
 
     if opt is not None:
         perm, opt_res = opt
@@ -341,10 +336,24 @@ async def balatro_simulate_play(
             "score_gain": opt_res.total_score - res.total_score,
         }
 
-    # Include Before vs. After comparison whenever simulating a Joker addition or replacement!
+    # Include Before vs. After comparison whenever simulating a Joker addition, swap, or pure sell!
     if candidate_joker is not None or replace_joker_index is not None:
-        base_res = score_play(state, played, held, jokers_override=base_jokers)
-        base_opt = suggest_optimal_joker_order(state, played, held, jokers_override=base_jokers)
+        base_res = score_play(
+            state,
+            played,
+            held,
+            jokers_override=base_jokers,
+            joker_limit_override=state.jokers.limit,
+            card_sharp_active_override=cs_override,
+        )
+        base_opt = suggest_optimal_joker_order(
+            state,
+            played,
+            held,
+            jokers_override=base_jokers,
+            joker_limit_override=state.jokers.limit,
+            card_sharp_active_override=cs_override,
+        )
         base_best = base_opt[1].total_score if base_opt else base_res.total_score
         sim_best = opt[1].total_score if opt else res.total_score
         out["swap_comparison"] = {
@@ -549,7 +558,7 @@ async def balatro_execute_action(
             play_prediction = compute_play_prediction(
                 pre_state, cards=cards, joker_order=joker_order, hand_order=hand_order
             )
-        await _client.call(action, params)
+        rpc_res = await _client.call(action, params)
         fresh = await _client.get_state(include_hidden=False)
     except BalatroRPCError as exc:
         return {"ok": False, "action": action, "error": str(exc)}
@@ -557,6 +566,10 @@ async def balatro_execute_action(
     summary = build_advice_context(fresh, top_k=3)
     summary["ok"] = True
     summary["executed_action"] = action
+    if isinstance(rpc_res, dict) and rpc_res.get("settled") is False:
+        summary["action_settled"] = False
+        if rpc_res.get("warning"):
+            summary["bridge_warning"] = str(rpc_res["warning"])
     if action == "play":
         mismatch = evaluate_play_audit(play_prediction, fresh)
         if mismatch is not None:
