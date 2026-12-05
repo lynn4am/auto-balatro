@@ -12,11 +12,12 @@ import subprocess
 import sys
 import tarfile
 import time
+import zipfile
 from pathlib import Path
 
 import httpx
 
-from auto_balatro.config import MOD_FOLDER_NAME, load_config, locate_mod_source
+from auto_balatro.config import MOD_FOLDER_NAME, default_lovely_filename, load_config, locate_mod_source
 from auto_balatro.engine.advisor import build_advice_context
 from auto_balatro.mcp_server import run_mcp_server
 from auto_balatro.models import GameStateModel
@@ -26,50 +27,84 @@ from auto_balatro.rpc_client import BalatroBridgeClient
 LOVELY_RELEASE_API = "https://api.github.com/repos/ethangreen-dev/lovely-injector/releases/latest"
 
 
-def _download_lovely_macos(dest_dylib: Path) -> Path:
-    machine = platform.machine().lower()
-    arch_tag = "aarch64-apple-darwin" if machine in ("arm64", "aarch64") else "x86_64-apple-darwin"
+def _resolve_lovely_asset_spec(
+    sys_name: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, str, str]:
+    """Return `(target_triple_substring, archive_ext, binary_filename)` for lovely-injector."""
+    os_name = sys_name or platform.system()
+    arch = (machine or platform.machine()).lower()
+    if os_name == "Darwin":
+        triple = "aarch64-apple-darwin" if arch in ("arm64", "aarch64") else "x86_64-apple-darwin"
+        return triple, ".tar.gz", "liblovely.dylib"
+    if os_name == "Windows":
+        return "x86_64-pc-windows-msvc", ".zip", "version.dll"
+    if os_name == "Linux":
+        triple = "aarch64-unknown-linux-gnu" if arch in ("arm64", "aarch64") else "x86_64-unknown-linux-gnu"
+        return triple, ".tar.gz", "liblovely.so"
+    raise RuntimeError(f"Unsupported platform for automatic Lovely download: {os_name} ({arch})")
 
-    print(f"[auto-balatro] Fetching latest lovely-injector release for {arch_tag}...")
+
+def _download_lovely(
+    dest_path: Path,
+    *,
+    sys_name: str | None = None,
+    machine: str | None = None,
+) -> Path:
+    os_name = sys_name or platform.system()
+    triple, archive_ext, bin_name = _resolve_lovely_asset_spec(os_name, machine)
+
+    print(f"[auto-balatro] Fetching latest lovely-injector release for {triple}...")
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-        rel = client.get(LOVELY_RELEASE_API, headers={"User-Agent": "auto-balatro/0.1.0"})
+        rel = client.get(LOVELY_RELEASE_API, headers={"User-Agent": "auto-balatro/0.3.0"})
         rel.raise_for_status()
         data = rel.json()
         tag = data.get("tag_name", "latest")
         asset_url = None
         for asset in data.get("assets", []):
             name = asset.get("name", "")
-            if arch_tag in name and name.endswith(".tar.gz"):
+            if triple in name and name.endswith(archive_ext):
                 asset_url = asset.get("browser_download_url")
                 break
         if not asset_url:
-            raise RuntimeError(f"Could not find {arch_tag} asset in lovely-injector {tag}")
+            raise RuntimeError(f"Could not find {triple} ({archive_ext}) asset in lovely-injector {tag}")
 
         print(f"[auto-balatro] Downloading {asset_url} ({tag})...")
         archive_resp = client.get(asset_url)
         archive_resp.raise_for_status()
 
-    dest_dylib.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(archive_resp.content), mode="r:gz") as tf:
-        extracted = False
-        for member in tf.getmembers():
-            if member.name.endswith("liblovely.dylib"):
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    continue
-                dest_dylib.write_bytes(fobj.read())
-                dest_dylib.chmod(0o755)
-                extracted = True
-                break
-        if not extracted:
-            raise RuntimeError("Archive did not contain liblovely.dylib")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if archive_ext == ".zip":
+        with zipfile.ZipFile(io.BytesIO(archive_resp.content)) as zf:
+            extracted = False
+            for info in zf.infolist():
+                if info.filename.lower().endswith(bin_name.lower()):
+                    dest_path.write_bytes(zf.read(info))
+                    extracted = True
+                    break
+            if not extracted:
+                raise RuntimeError(f"Zip archive did not contain {bin_name}")
+    else:
+        with tarfile.open(fileobj=io.BytesIO(archive_resp.content), mode="r:gz") as tf:
+            extracted = False
+            for member in tf.getmembers():
+                if member.name.endswith(bin_name):
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    dest_path.write_bytes(fobj.read())
+                    dest_path.chmod(0o755)
+                    extracted = True
+                    break
+            if not extracted:
+                raise RuntimeError(f"Archive did not contain {bin_name}")
 
     # Ensure macOS Gatekeeper quarantine attribute is cleared
-    if platform.system() == "Darwin":
-        subprocess.run(["xattr", "-cr", str(dest_dylib)], check=False, capture_output=True)
+    if os_name == "Darwin":
+        subprocess.run(["xattr", "-cr", str(dest_path)], check=False, capture_output=True)
 
-    print(f"[auto-balatro] Installed liblovely.dylib -> {dest_dylib}")
-    return dest_dylib
+    print(f"[auto-balatro] Installed {bin_name} -> {dest_path}")
+    return dest_path
 
 
 def cmd_install_mod(args: argparse.Namespace) -> int:
@@ -77,16 +112,11 @@ def cmd_install_mod(args: argparse.Namespace) -> int:
     assert cfg.mods_dir is not None
     assert cfg.lovely_dylib_path is not None
 
+    bin_name = default_lovely_filename()
     if not cfg.lovely_dylib_path.exists() or args.force_download_lovely:
-        if platform.system() != "Darwin":
-            print(
-                f"[auto-balatro] Please install lovely-injector manually at {cfg.lovely_dylib_path} "
-                "(auto-download currently supports macOS)."
-            )
-        else:
-            _download_lovely_macos(cfg.lovely_dylib_path)
+        _download_lovely(cfg.lovely_dylib_path)
     else:
-        print(f"[auto-balatro] Found existing liblovely.dylib at {cfg.lovely_dylib_path}")
+        print(f"[auto-balatro] Found existing {bin_name} at {cfg.lovely_dylib_path}")
 
     mod_src = locate_mod_source()
     cfg.mods_dir.mkdir(parents=True, exist_ok=True)
@@ -98,12 +128,17 @@ def cmd_install_mod(args: argparse.Namespace) -> int:
         else:
             shutil.rmtree(target_mod)
 
-    if args.copy:
+    use_copy = args.copy
+    if not use_copy:
+        try:
+            target_mod.symlink_to(mod_src, target_is_directory=True)
+            print(f"[auto-balatro] Symlinked bridge mod -> {target_mod} -> {mod_src}")
+        except OSError:
+            # Windows without Developer Mode may disallow directory symlinks; fall back cleanly to copy
+            use_copy = True
+    if use_copy:
         shutil.copytree(mod_src, target_mod)
         print(f"[auto-balatro] Copied bridge mod -> {target_mod}")
-    else:
-        target_mod.symlink_to(mod_src, target_is_directory=True)
-        print(f"[auto-balatro] Symlinked bridge mod -> {target_mod} -> {mod_src}")
 
     return 0
 
@@ -142,24 +177,46 @@ def cmd_launch(args: argparse.Namespace) -> int:
     env["AUTO_BALATRO_HOST"] = cfg.host
     env["AUTO_BALATRO_PORT"] = str(cfg.port)
 
-    if platform.system() == "Darwin" and cfg.balatro_path.suffix == ".app":
+    sys_name = platform.system()
+    if sys_name == "Darwin" and cfg.balatro_path.suffix == ".app":
         love_bin = cfg.balatro_path / "Contents/MacOS/love"
         env["DYLD_INSERT_LIBRARIES"] = str(cfg.lovely_dylib_path)
         cmd = [str(love_bin)]
         cwd = str(cfg.balatro_path.parent)
+    elif sys_name == "Linux":
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = (
+            f"{cfg.lovely_dylib_path}:{prev_preload}" if prev_preload else str(cfg.lovely_dylib_path)
+        )
+        if cfg.balatro_path.is_dir():
+            love_file = cfg.balatro_path / "Balatro.love"
+            exe_file = cfg.balatro_path / "Balatro"
+            cmd = ["love", str(love_file)] if love_file.exists() else [str(exe_file)]
+            cwd = str(cfg.balatro_path)
+        else:
+            cmd = [str(cfg.balatro_path)]
+            cwd = str(cfg.balatro_path.parent)
     else:
+        # Windows (`version.dll` sits alongside `Balatro.exe`) or custom executable
         cmd = [str(cfg.balatro_path)]
         cwd = str(cfg.balatro_path.parent)
 
     print(f"[auto-balatro] Launching Balatro with Lovely bridge on {cfg.rpc_url}...")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.DEVNULL if args.background else None,
-        stderr=subprocess.DEVNULL if args.background else None,
-        start_new_session=args.background,
-    )
+    popen_kwargs: dict[str, object] = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.DEVNULL if args.background else None,
+        "stderr": subprocess.DEVNULL if args.background else None,
+    }
+    if args.background:
+        if sys_name == "Windows":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
 
     if args.wait_ready or args.background:
         deadline = time.time() + 20.0
@@ -211,9 +268,9 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_inst = sub.add_parser("install-mod", help="Download Lovely (macOS) and link auto-balatro-bridge mod")
+    p_inst = sub.add_parser("install-mod", help="Download Lovely (macOS/Windows/Linux) and link auto-balatro-bridge mod")
     p_inst.add_argument("--balatro-path", help="Custom path to Balatro.app or executable")
-    p_inst.add_argument("--force-download-lovely", action="store_true", help="Re-download liblovely.dylib")
+    p_inst.add_argument("--force-download-lovely", action="store_true", help="Re-download Lovely injector binary")
     p_inst.add_argument("--copy", action="store_true", help="Copy mod files instead of symlinking")
 
     p_launch = sub.add_parser("launch", help="Launch Balatro with Lovely bridge injected")

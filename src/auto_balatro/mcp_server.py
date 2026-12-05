@@ -9,13 +9,14 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from auto_balatro.audit import compute_play_prediction, evaluate_play_audit
 from auto_balatro.engine.advisor import build_advice_context
 from auto_balatro.engine.scorer import score_play, suggest_optimal_joker_order
 from auto_balatro.models import CardModel, GameStateModel, RANK_ORDER
 from auto_balatro.rpc_client import BalatroBridgeClient, BalatroRPCError
 
 
-EXPECTED_BRIDGE_SCHEMA_VERSION = 3
+EXPECTED_BRIDGE_SCHEMA_VERSION = 4
 _PKG_DIR = Path(__file__).resolve().parent
 
 
@@ -52,11 +53,15 @@ def _detect_staleness(state: GameStateModel) -> dict[str, str]:
 ADVISOR_INSTRUCTIONS = """You are an expert, fast-moving Balatro Co-pilot playing alongside the user.
 
 Core Behavioral Principles (Advisor-First):
-1. NEVER do mental arithmetic for hand scores or draw odds—always call `balatro_get_advice_context` (or `balatro_simulate_play`) first, which computes exact scores across all legal plays, optimal Joker/card ordering, lethal checks, and hypergeometric discard odds in ~5–15ms.
+1. NEVER do mental arithmetic for hand scores or draw odds—always call `balatro_get_advice_context` (or `balatro_simulate_play`) first, which computes exact scores across all legal plays, optimal Joker/card ordering, lethal checks, multi-hand pace, and hypergeometric discard odds in ~5–15ms.
 2. Default to ADVISING, NOT taking over:
-   - Explain the best line concisely (lethal check, economy/interest tiers, Gold card / Blue or Purple Seal value, Boss Blind traps, Joker synergies).
-   - Use `balatro_highlight_suggestion` to visually pop up your recommended cards in the player's hand so they can inspect and click Play/Discard themselves!
-3. ONLY call `balatro_execute_action` (to actually play, discard, buy, sell, reroll, rearrange, continue_endless, or advance blinds) when the user EXPLICITLY asks you to perform the action for them.
+   - Explain the best line concisely (lethal check, economy/interest tiers, Gold card / Blue or Purple Seal value, Boss Blind hazards, Joker synergies).
+   - Use `balatro_highlight_suggestion` with `intent="play"` (blue), `intent="discard"` (red), or `intent="buy"` on Shop/Pack `target_area` (`shop_jokers`, `shop_vouchers`, `shop_boosters`, `pack`) so the player sees unambiguous native highlights and floating pixel cues without switching focus back to count card slots.
+3. ONLY call `balatro_execute_action` when the user EXPLICITLY asks you to act for them, respecting Checkpointed Autopilot tiers:
+   - Single-Blind Autopilot: finish the current blind and pause at Round Eval / Shop.
+   - Per-Ante Cruise (default for multi-round autopilot): cruise through each Ante, output a concise 2-line post-Boss summary (core build scaling, cash/interest, next Ante Boss preview), and continue.
+   - Mandatory Smart Pause: whenever `smart_pause_triggers` is non-empty (S-tier Joker with full slots, Spectral Pack, build-counter Boss Blind, scarce Glass shatter risk, survival danger, or Obelisk/Ride the Bus/The Ox hazard), STOP and present a crisp 2-option decision to the user before proceeding.
+   - Use atomic `joker_order` / `hand_order` + short `toast_text` directly on `play` / `discard` / `use_consumable` to avoid multi-step stutter and narrate key moves cleanly inside the game window.
 """
 
 mcp = MCPServer(
@@ -358,7 +363,7 @@ async def balatro_simulate_play(
 
 @mcp.tool(
     name="balatro_highlight_suggestion",
-    title="Highlight Recommended Cards in Hand (Non-Destructive Co-Pilot Cue)",
+    title="Highlight Recommended Cards in Hand, Shop, or Pack (Non-Destructive Co-Pilot Cue)",
     annotations=ToolAnnotations(
         readOnlyHint=False,
         destructiveHint=False,
@@ -368,31 +373,68 @@ async def balatro_simulate_play(
 )
 async def balatro_highlight_suggestion(
     cards: list[int],
+    intent: Literal["play", "discard", "buy"] = "play",
+    target_area: Literal["hand", "shop_jokers", "shop_vouchers", "shop_boosters", "pack"] = "hand",
     apply_optimal_joker_order: list[int] | None = None,
     apply_optimal_hand_order: list[int] | None = None,
+    toast_text: str | None = None,
 ) -> dict[str, Any]:
-    """Pop up / highlight `cards` (0-based hand indices) directly inside the live Balatro window
-    WITHOUT playing or discarding them, so the player sees your suggestion and native HUD preview.
+    """Visually highlight recommended cards inside the live Balatro window WITHOUT ending the turn.
 
-    Optionally pass `apply_optimal_joker_order` and/or `apply_optimal_hand_order` (0-based permutations)
-    to align left-to-right scoring order at the same time.
+    - In `target_area="hand"` (default): pops up cards + native `juice_up()` + color-coded pixel cue
+      (`intent="play"` -> Blue; `intent="discard"` -> Red), eliminating play-vs-discard misclicks.
+    - In `target_area="shop_jokers"|"shop_vouchers"|"shop_boosters"|"pack"`: selects the recommended
+      item (`card:highlight(true)` so its native BUY/USE button stays visible) + gold cue.
+    - Optionally pass `apply_optimal_joker_order`, `apply_optimal_hand_order`, and a short `toast_text`
+      (<= 30 chars) in one atomic call.
     """
+    rpc_params: dict[str, Any] = {
+        "cards": cards,
+        "intent": intent,
+        "target_area": target_area,
+        "clear_first": True,
+    }
+    if apply_optimal_joker_order is not None:
+        rpc_params["joker_order"] = apply_optimal_joker_order
+    if apply_optimal_hand_order is not None:
+        rpc_params["hand_order"] = apply_optimal_hand_order
+    if toast_text is not None:
+        rpc_params["toast_text"] = toast_text
+
     try:
-        if apply_optimal_joker_order is not None:
-            await _client.call("rearrange", {"target": "jokers", "order": apply_optimal_joker_order})
-        # Highlight BEFORE rearranging hand so selected Card references stay highlighted across new positions!
-        await _client.call("highlight", {"cards": cards, "clear_first": True})
-        if apply_optimal_hand_order is not None:
-            await _client.call("rearrange", {"target": "hand", "order": apply_optimal_hand_order})
+        await _client.call("highlight", rpc_params)
         fresh = await _client.get_state(include_hidden=False)
     except BalatroRPCError as exc:
         return {"ok": False, "error": str(exc)}
 
-    hl_labels = [c.short_label() for c in fresh.hand.cards if c.highlighted]
+    if target_area == "hand":
+        hl_labels = [c.short_label() for c in fresh.hand.cards if c.highlighted]
+        note = (
+            "Cards highlighted in hand (DISCARD intent — red cue) for player review."
+            if intent == "discard"
+            else "Cards highlighted in hand (PLAY intent — blue cue) for player review."
+        )
+    elif target_area == "pack" and fresh.pack:
+        hl_labels = [c.short_label() for c in fresh.pack.cards if c.highlighted]
+        note = "Recommended Booster Pack card highlighted with native USE/SELECT cue."
+    elif fresh.shop:
+        area_obj = (
+            fresh.shop.jokers
+            if target_area == "shop_jokers"
+            else (fresh.shop.vouchers if target_area == "shop_vouchers" else fresh.shop.boosters)
+        )
+        hl_labels = [c.short_label() for c in area_obj.cards if c.highlighted]
+        note = f"Recommended Shop item highlighted in `{target_area}` with native BUY cue."
+    else:
+        hl_labels = []
+        note = "Highlight cue sent."
+
     return {
         "ok": True,
+        "target_area": target_area,
+        "intent": intent,
         "highlighted_in_game": hl_labels,
-        "note": "Cards are now highlighted in the game UI for the player to review and click Play/Discard.",
+        "note": note,
     }
 
 
@@ -414,6 +456,7 @@ async def balatro_execute_action(
         "discard",
         "select_blind",
         "skip_blind",
+        "reroll_boss",
         "continue_endless",
         "cash_out",
         "next_round",
@@ -426,6 +469,8 @@ async def balatro_execute_action(
     cards: list[int] | None = None,
     target: Literal["jokers", "hand", "consumables"] | None = None,
     order: list[int] | None = None,
+    joker_order: list[int] | None = None,
+    hand_order: list[int] | None = None,
     area: Literal["jokers", "vouchers", "boosters"] | None = None,
     index: int | None = None,
     buy_and_use: bool = False,
@@ -433,27 +478,29 @@ async def balatro_execute_action(
     deck: str | None = None,
     stake: int | None = None,
     seed: str | None = None,
+    toast_text: str | None = None,
 ) -> dict[str, Any]:
     """Execute a live gameplay mutation in Balatro.
 
     IMPORTANT: Because this is an Advisor-first Co-pilot, ONLY call this tool when the user
     explicitly instructs you to act on their behalf (e.g., 'play that hand', 'rearrange my jokers',
-    'buy Blueprint', 'enter endless mode', 'clear this Small Blind for me').
+    'buy Blueprint', 'reroll the Boss Blind', 'enter endless mode', 'cruise through this Ante').
 
     Parameter guide by `action`:
     - `start_run`: optional `deck` (e.g. 'b_red'), `stake` (1..8), `seed`
     - `rearrange`: `target` ('jokers'|'hand'|'consumables') + `order` (0-based permutation)
-    - `play` / `discard`: `cards` (0-based hand indices; if omitted, uses currently highlighted cards).
+    - `play` / `discard`: `cards` (0-based hand indices; if omitted, uses currently highlighted cards),
+      plus optional atomic `joker_order`, `hand_order`, and short `toast_text` (eliminates extra turns!).
       For `play`, passing non-ascending indices like `[3, 2]` automatically aligns their left-to-right `T.x`
       order so card `3` triggers first (critical for Hanging Chad / Photograph).
-    - `select_blind` / `skip_blind` / `continue_endless` / `cash_out` / `next_round` / `reroll`: no extra args needed
+    - `select_blind` / `skip_blind` / `reroll_boss` / `continue_endless` / `cash_out` / `next_round` / `reroll`:
+      no extra args needed (`reroll_boss` requires Director's Cut or Retcon voucher and $10 in BLIND_SELECT)
     - `buy`: `area` ('jokers'|'vouchers'|'boosters') + `index` (0-based) + optional `buy_and_use`
     - `sell`: `target` ('jokers'|'consumables') + `index` (0-based)
-    - `use_consumable`: `index` (0-based consumable) + optional `cards` (target hand indices for Tarots/Spectrals).
-      For Death (`c_death`), pass `[victim_index, copy_source_index]` (left card turns into right card); the bridge
-      automatically aligns their physical left-to-right `T.x` order before casting.
-    - `pack_action`: `skip_pack=True` OR `index` (0-based pack card) + optional `cards` (target hand indices; same
-      `[victim_index, copy_source_index]` order guarantee for Death inside Arcana Packs).
+    - `use_consumable`: `index` (0-based consumable) + optional `cards` (target hand indices), `joker_order`,
+      `hand_order`. For Death (`c_death`), pass `[victim_index, copy_source_index]` (left turns into right).
+    - `pack_action`: `skip_pack=True` OR `index` (0-based pack card) + optional `cards` (target hand indices).
+    - `toast_text`: optional short native pixel cue (<= 30 chars) floated non-blockingly inside Balatro.
     """
     params: dict[str, Any] = {}
     if action == "start_run":
@@ -468,6 +515,10 @@ async def balatro_execute_action(
     elif action in ("play", "discard"):
         if cards is not None:
             params["cards"] = cards
+        if joker_order is not None:
+            params["joker_order"] = joker_order
+        if hand_order is not None:
+            params["hand_order"] = hand_order
     elif action == "buy":
         params = {"area": area or "jokers", "index": index, "buy_and_use": buy_and_use}
     elif action == "sell":
@@ -476,6 +527,10 @@ async def balatro_execute_action(
         params = {"index": index}
         if cards is not None:
             params["hand_cards"] = cards
+        if joker_order is not None:
+            params["joker_order"] = joker_order
+        if hand_order is not None:
+            params["hand_order"] = hand_order
     elif action == "pack_action":
         if skip_pack:
             params = {"skip": True}
@@ -484,7 +539,16 @@ async def balatro_execute_action(
             if cards is not None:
                 params["hand_cards"] = cards
 
+    if toast_text is not None:
+        params["toast_text"] = toast_text
+
+    play_prediction = None
     try:
+        if action == "play":
+            pre_state = await _client.get_state(include_hidden=False)
+            play_prediction = compute_play_prediction(
+                pre_state, cards=cards, joker_order=joker_order, hand_order=hand_order
+            )
         await _client.call(action, params)
         fresh = await _client.get_state(include_hidden=False)
     except BalatroRPCError as exc:
@@ -493,6 +557,11 @@ async def balatro_execute_action(
     summary = build_advice_context(fresh, top_k=3)
     summary["ok"] = True
     summary["executed_action"] = action
+    if action == "play":
+        mismatch = evaluate_play_audit(play_prediction, fresh)
+        if mismatch is not None:
+            summary["score_audit_mismatch"] = mismatch
+    summary.update(_detect_staleness(fresh))
     return summary
 
 

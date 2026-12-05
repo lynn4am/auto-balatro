@@ -24,17 +24,49 @@ class AutoBalatroConfig:
         return f"http://{self.host}:{self.port}"
 
 
-def default_mods_dir() -> Path:
-    sys_name = platform.system()
+def default_lovely_filename(sys_name: str | None = None) -> str:
+    os_name = sys_name or platform.system()
+    if os_name == "Darwin":
+        return "liblovely.dylib"
+    if os_name == "Windows":
+        return "version.dll"
+    return "liblovely.so"
+
+
+def default_lovely_path(balatro_path: Path | None, sys_name: str | None = None) -> Path:
+    os_name = sys_name or platform.system()
+    fname = default_lovely_filename(os_name)
+    if balatro_path is not None:
+        if os_name == "Darwin" and balatro_path.suffix == ".app":
+            return balatro_path.parent / fname
+        if balatro_path.is_dir():
+            return balatro_path / fname
+        return balatro_path.parent / fname
+    if os_name == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        return base / "auto-balatro" / fname
+    return Path.home() / ".local/share/auto-balatro" / fname
+
+
+def default_mods_dir(sys_name: str | None = None) -> Path:
+    os_name = sys_name or platform.system()
     home = Path.home()
-    if sys_name == "Darwin":
+    if os_name == "Darwin":
         return home / "Library/Application Support/Balatro/Mods"
-    if sys_name == "Windows":
+    if os_name == "Windows":
         appdata = os.environ.get("APPDATA")
         if appdata:
             return Path(appdata) / "Balatro/Mods"
         return home / "AppData/Roaming/Balatro/Mods"
-    return home / ".config/love/Mods"
+    # Native Linux Love2D / Steam Proton fallback
+    proton_mods = (
+        home
+        / ".local/share/Steam/steamapps/compatdata/2379780/pfx/drive_c/users/steamuser/AppData/Roaming/Balatro/Mods"
+    )
+    if proton_mods.parent.exists():
+        return proton_mods
+    return home / ".local/share/love/Balatro/Mods"
 
 
 def discover_balatro_path(explicit: str | Path | None = None) -> Path | None:
@@ -105,10 +137,8 @@ def load_config(
     lovely_env = os.environ.get("LOVELY_PATH")
     if lovely_env:
         l_path: Path | None = Path(lovely_env).expanduser()
-    elif b_path is not None and b_path.suffix == ".app":
-        l_path = b_path.parent / "liblovely.dylib"
     else:
-        l_path = Path.home() / ".local/share/auto-balatro/liblovely.dylib"
+        l_path = default_lovely_path(b_path)
 
     return AutoBalatroConfig(
         host=resolved_host,
