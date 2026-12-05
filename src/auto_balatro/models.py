@@ -275,6 +275,7 @@ class FullDeckSummaryModel(BaseModel):
 
 
 class GameStateModel(BaseModel):
+    bridge_schema_version: int | None = None
     phase: str = "UNKNOWN"
     stage: str = "OTHER"
     is_pack_phase: bool = False

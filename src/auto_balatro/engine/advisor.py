@@ -8,6 +8,7 @@ from typing import Any
 from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary
 from auto_balatro.engine.scorer import (
     build_scoring_context,
+    fast_reorder_score_probe,
     generate_candidate_plays,
     score_play,
     suggest_optimal_hand_order,
@@ -87,6 +88,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
     chips_scored = int(state.current_round.chips_scored)
     chips_target = int(active_blind.chips_target) if active_blind else 0
     chips_remaining = max(0, chips_target - chips_scored)
+    free_cons_slots = max(0, (state.consumables.limit or 2) - state.consumables.count)
 
     status_block: dict[str, Any] = {
         "ante": state.run.ante,
@@ -98,6 +100,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         "chips_scored": chips_scored,
         "chips_target": chips_target,
         "chips_remaining_to_win": chips_remaining,
+        "consumable_slots": f"{state.consumables.count}/{state.consumables.limit or 2}",
     }
     if state.run.last_tarot_planet_key:
         status_block["last_tarot_planet"] = {
@@ -173,10 +176,11 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 "exact_score": hl_res.total_score,
                 "expected_score": hl_res.expected_score,
                 "lethal_this_hand": hl_res.allowed and (hl_res.total_score >= chips_remaining),
+                "glass_cards_played": hl_res.glass_cards_played,
                 "rng_notes": hl_res.rng_notes,
             }
 
-        # 2. Enumerate legal subsets (100% exact up to 12 free cards; structure-aware for >12 cards)
+        # 2. Phase A: Enumerate legal subsets (100% exact up to 12 free cards; structure-aware for >12 cards)
         max_play = min(state.hand.highlighted_limit or 5, len(hand_cards))
         forced_cards = [c for c in hand_cards if c.forced_selection]
         play_subsets = generate_candidate_plays(
@@ -194,6 +198,9 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
             res = score_play(state, played, held, ctx=ctx)
             if not res.allowed:
                 continue
+            fast_probe = fast_reorder_score_probe(state, played, held, ctx)
+            potential_score = max(res.total_score, fast_probe)
+            effective_blue = min(res.blue_seal_triggers, free_cons_slots)
             candidates.append(
                 {
                     "indices": [c.index for c in played],
@@ -205,88 +212,150 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "exact_score": res.total_score,
                     "expected_score": res.expected_score,
                     "lethal": res.total_score >= chips_remaining,
+                    "glass_cards_played": res.glass_cards_played,
                     "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
-                    "blue_seal_planet_if_lethal": res.blue_seal_triggers if (res.total_score >= chips_remaining) else 0,
+                    "blue_seal_planet_if_lethal": effective_blue if (res.total_score >= chips_remaining) else 0,
                     "rng_notes": res.rng_notes,
+                    "_potential_score": potential_score,
+                    "_raw_blue_seals": res.blue_seal_triggers,
                     "_played_objs": played,
                     "_held_objs": held,
                 }
             )
 
+        # Rank by potential score (so reorder-dependent Hanging Chad / Photograph lethal plays rise to the top!)
         candidates.sort(
-            key=lambda x: (x["exact_score"], x["end_of_round_gold_dollars"], -len(x["indices"])),
+            key=lambda x: (
+                x["_potential_score"],
+                x["exact_score"],
+                -x["glass_cards_played"],
+                x["end_of_round_gold_dollars"],
+                -len(x["indices"]),
+            ),
             reverse=True,
         )
 
-        # Deduplicate plays that only differ by non-scoring dead kickers so top_plays shows distinct lines
-        distinct_candidates: list[dict[str, Any]] = []
+        # Deduplicate redundant dead-kicker variants while keeping Top-15 distinct lines for exact k! reorder refinement
+        refine_pool: list[dict[str, Any]] = []
         seen_sigs: set[tuple[Any, ...]] = set()
         for c in candidates:
-            sig = (c["hand_type"], c["exact_score"], c["end_of_round_gold_dollars"])
+            sig = (c["hand_type"], c["_potential_score"], c["exact_score"], c["glass_cards_played"], c["end_of_round_gold_dollars"])
             if sig not in seen_sigs:
                 seen_sigs.add(sig)
-                distinct_candidates.append(c)
+                refine_pool.append(c)
+                if len(refine_pool) >= max(15, top_k + 5):
+                    break
 
-        if len(distinct_candidates) < top_k:
-            used_idx_tuples = {tuple(x["indices"]) for x in distinct_candidates}
+        if len(refine_pool) < top_k:
+            used_idx_tuples = {tuple(x["indices"]) for x in refine_pool}
             for c in candidates:
                 if tuple(c["indices"]) not in used_idx_tuples:
-                    distinct_candidates.append(c)
-                    if len(distinct_candidates) >= top_k:
+                    refine_pool.append(c)
+                    if len(refine_pool) >= top_k:
                         break
 
-        # Check if any lethal play preserves MORE Gold cards / Blue Seals than the raw max-score play
+        # 3. Phase B: Exact k! played-card + held-card permutation search on the Top-15 candidates (<2ms total!)
+        for c in refine_pool:
+            hand_opt = suggest_optimal_hand_order(state, c["indices"], ctx=ctx)
+            if hand_opt is not None:
+                h_perm, h_res = hand_opt
+                c["requires_hand_rearrange"] = True
+                c["reordered_score"] = h_res.total_score
+                c["reordered_lethal"] = h_res.total_score >= chips_remaining
+                c["recommended_hand_order"] = h_perm
+                c["_effective_best"] = h_res.total_score
+            else:
+                c["_effective_best"] = c["exact_score"]
+
+        refine_pool.sort(
+            key=lambda x: (
+                x["_effective_best"],
+                -x["glass_cards_played"],
+                x["end_of_round_gold_dollars"],
+                -len(x["indices"]),
+            ),
+            reverse=True,
+        )
+
+        # Value-maximizing lethal line: avoid shattering Glass cards first, then preserve Gold $ & Blue Seals!
+        all_lethal = [
+            c for c in candidates if c["lethal"]
+        ] + [
+            c for c in refine_pool if c.get("reordered_lethal") and not c["lethal"]
+        ]
         lethal_value_play: dict[str, Any] | None = None
-        if candidates and candidates[0]["lethal"]:
+        if all_lethal and refine_pool:
+            top0 = refine_pool[0]
             best_val = max(
-                (c for c in candidates if c["lethal"]),
+                all_lethal,
                 key=lambda x: (
+                    -x["glass_cards_played"],
                     x["end_of_round_gold_dollars"],
                     x["blue_seal_planet_if_lethal"],
                     -len(x["indices"]),
-                    x["exact_score"],
+                    x.get("reordered_score", x["exact_score"]),
                 ),
             )
             if (
-                best_val["end_of_round_gold_dollars"] > candidates[0]["end_of_round_gold_dollars"]
-                or best_val["blue_seal_planet_if_lethal"] > candidates[0]["blue_seal_planet_if_lethal"]
+                best_val["glass_cards_played"] < top0["glass_cards_played"]
+                or best_val["end_of_round_gold_dollars"] > top0["end_of_round_gold_dollars"]
+                or best_val["blue_seal_planet_if_lethal"] > top0["blue_seal_planet_if_lethal"]
             ):
                 lethal_value_play = {k: v for k, v in best_val.items() if not k.startswith("_")}
 
-        # Check Joker & Hand left-to-right reorder opportunities on the #1 play
-        if candidates:
-            top_cand = candidates[0]
-            joker_opt = suggest_optimal_joker_order(
-                state, top_cand["_played_objs"], top_cand["_held_objs"]
-            )
-            if joker_opt is not None:
+        # Joker & Hand reorder banners on the #1 play
+        if refine_pool:
+            top_cand = refine_pool[0]
+            # Evaluate Joker ordering against the best hand arrangement for top_cand
+            eval_played = top_cand["_played_objs"]
+            eval_held = top_cand["_held_objs"]
+            if top_cand.get("recommended_hand_order"):
+                by_idx = {c.index: c for c in hand_cards}
+                n_play = len(top_cand["indices"])
+                eval_played = [by_idx[i] for i in top_cand["recommended_hand_order"][:n_play]]
+                eval_held = [by_idx[i] for i in top_cand["recommended_hand_order"][n_play:]]
+            base_for_joker = top_cand.get("reordered_score", top_cand["exact_score"])
+            joker_opt = suggest_optimal_joker_order(state, eval_played, eval_held)
+            if joker_opt is not None and joker_opt[1].total_score > base_for_joker:
                 opt_perm, opt_res = joker_opt
                 out["joker_reorder_opportunity"] = {
-                    "current_best_score": top_cand["exact_score"],
+                    "current_best_score": base_for_joker,
                     "reordered_score": opt_res.total_score,
-                    "score_gain": opt_res.total_score - top_cand["exact_score"],
+                    "score_gain": opt_res.total_score - base_for_joker,
                     "recommended_joker_order": opt_perm,
                     "recommended_joker_names": [state.jokers.cards[i].name for i in opt_perm],
                 }
 
-            hand_opt = suggest_optimal_hand_order(state, top_cand["indices"], ctx=ctx)
-            if hand_opt is not None:
-                h_perm, h_res = hand_opt
+            if top_cand.get("requires_hand_rearrange"):
                 out["hand_reorder_opportunity"] = {
                     "current_best_score": top_cand["exact_score"],
-                    "reordered_score": h_res.total_score,
-                    "score_gain": h_res.total_score - top_cand["exact_score"],
-                    "recommended_hand_order": h_perm,
+                    "reordered_score": top_cand["reordered_score"],
+                    "score_gain": top_cand["reordered_score"] - top_cand["exact_score"],
+                    "recommended_hand_order": top_cand["recommended_hand_order"],
                 }
 
+        # Tactical notes (Purple Seals & Blue Seals vs Consumable slot capacity!)
+        notes: list[str] = []
         purple_seals = [c.short_label() for c in hand_cards if c.seal == "Purple" and not c.debuff]
         if purple_seals and state.current_round.discards_left > 0:
-            out["tactical_notes"] = [
-                f"Purple Seal card(s) in hand {purple_seals}: discarding them yields free Tarot card(s) if consumable slots allow!"
-            ]
+            if free_cons_slots > 0:
+                notes.append(
+                    f"Purple Seal card(s) in hand {purple_seals}: discarding yields free Tarot ({free_cons_slots} consumable slot(s) free)."
+                )
+            else:
+                notes.append(
+                    f"Purple Seal card(s) in hand {purple_seals}, but consumable slots are FULL ({state.consumables.count}/{state.consumables.limit or 2}) — use or sell a consumable before discarding to claim the Tarot!"
+                )
+        blue_seals_in_hand = [c.short_label() for c in hand_cards if c.seal == "Blue" and not c.debuff]
+        if blue_seals_in_hand and free_cons_slots == 0:
+            notes.append(
+                f"Blue Seal card(s) in hand {blue_seals_in_hand}, but consumable slots are FULL ({state.consumables.count}/{state.consumables.limit or 2}) — free a slot before winning the blind to receive the Planet card!"
+            )
+        if notes:
+            out["tactical_notes"] = notes
 
         out["top_plays"] = [
-            {k: v for k, v in c.items() if not k.startswith("_")} for c in distinct_candidates[:top_k]
+            {k: v for k, v in c.items() if not k.startswith("_")} for c in refine_pool[:top_k]
         ]
         if lethal_value_play:
             out["value_maximizing_lethal_play"] = lethal_value_play

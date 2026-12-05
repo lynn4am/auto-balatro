@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -12,6 +13,40 @@ from auto_balatro.engine.advisor import build_advice_context
 from auto_balatro.engine.scorer import score_play, suggest_optimal_joker_order
 from auto_balatro.models import CardModel, GameStateModel, RANK_ORDER
 from auto_balatro.rpc_client import BalatroBridgeClient, BalatroRPCError
+
+
+EXPECTED_BRIDGE_SCHEMA_VERSION = 3
+_PKG_DIR = Path(__file__).resolve().parent
+
+
+def _latest_python_mtime() -> float:
+    latest = 0.0
+    for p in _PKG_DIR.rglob("*.py"):
+        try:
+            mt = p.stat().st_mtime
+            if mt > latest:
+                latest = mt
+        except OSError:
+            pass
+    return latest
+
+
+_BOOT_PY_MTIME = _latest_python_mtime()
+
+
+def _detect_staleness(state: GameStateModel) -> dict[str, str]:
+    warnings: dict[str, str] = {}
+    if _latest_python_mtime() > _BOOT_PY_MTIME + 0.01:
+        warnings["stale_mcp_warning"] = (
+            "Python source files under src/auto_balatro/ were modified on disk after this MCP server started. "
+            "Restart the MCP server/session to pick up the latest engine fixes."
+        )
+    if (state.bridge_schema_version or 0) < EXPECTED_BRIDGE_SCHEMA_VERSION:
+        warnings["stale_bridge_warning"] = (
+            f"Balatro is running Lua bridge schema v{state.bridge_schema_version or 1} "
+            f"(expected v{EXPECTED_BRIDGE_SCHEMA_VERSION}). Restart Balatro to load the latest Lua bridge fixes."
+        )
+    return warnings
 
 
 ADVISOR_INSTRUCTIONS = """You are an expert, fast-moving Balatro Co-pilot playing alongside the user.
@@ -173,6 +208,7 @@ async def balatro_get_advice_context(top_k: int = 5) -> dict[str, Any]:
 
     packet = build_advice_context(state, top_k=max(1, min(top_k, 15)))
     packet["connected"] = True
+    packet.update(_detect_staleness(state))
     return packet
 
 
@@ -407,12 +443,17 @@ async def balatro_execute_action(
     Parameter guide by `action`:
     - `start_run`: optional `deck` (e.g. 'b_red'), `stake` (1..8), `seed`
     - `rearrange`: `target` ('jokers'|'hand'|'consumables') + `order` (0-based permutation)
-    - `play` / `discard`: `cards` (0-based hand indices; if omitted, uses currently highlighted cards)
+    - `play` / `discard`: `cards` (0-based hand indices; if omitted, uses currently highlighted cards).
+      For `play`, passing non-ascending indices like `[3, 2]` automatically aligns their left-to-right `T.x`
+      order so card `3` triggers first (critical for Hanging Chad / Photograph).
     - `select_blind` / `skip_blind` / `continue_endless` / `cash_out` / `next_round` / `reroll`: no extra args needed
     - `buy`: `area` ('jokers'|'vouchers'|'boosters') + `index` (0-based) + optional `buy_and_use`
     - `sell`: `target` ('jokers'|'consumables') + `index` (0-based)
-    - `use_consumable`: `index` (0-based consumable) + optional `cards` (target hand indices for Tarots/Spectrals)
-    - `pack_action`: `skip_pack=True` OR `index` (0-based pack card) + optional `cards` (target hand indices)
+    - `use_consumable`: `index` (0-based consumable) + optional `cards` (target hand indices for Tarots/Spectrals).
+      For Death (`c_death`), pass `[victim_index, copy_source_index]` (left card turns into right card); the bridge
+      automatically aligns their physical left-to-right `T.x` order before casting.
+    - `pack_action`: `skip_pack=True` OR `index` (0-based pack card) + optional `cards` (target hand indices; same
+      `[victim_index, copy_source_index]` order guarantee for Death inside Arcana Packs).
     """
     params: dict[str, Any] = {}
     if action == "start_run":

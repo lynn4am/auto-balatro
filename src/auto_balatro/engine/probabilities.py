@@ -1,4 +1,4 @@
-"""Hypergeometric discard draw odds (poker hands + value-card fishing), Joker alerts & interest math."""
+"""Hypergeometric discard draw odds (value fishing, core pair-up, poker hands), Joker alerts & economy math."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ def _hypergeom_at_least(population: int, successes_in_pop: int, draws: int, min_
 
 
 def _is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> bool:
+    """Cards that should NEVER be suggested as throwaway discards by default."""
     if c.debuff or c.hidden:
         return False
     if c.enhancement in ("m_steel", "m_gold", "m_glass"):
@@ -42,6 +43,47 @@ def _is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> 
     if has_shoot_moon and c.effective_rank_id() == 12:
         return True
     return False
+
+
+def _select_safe_discards(
+    pool: list[CardModel],
+    max_draws: int,
+    state: GameStateModel,
+    *,
+    has_baron: bool,
+    has_shoot_moon: bool,
+    free_cons_slots: int,
+) -> list[CardModel]:
+    """Filter out protected hold cards and rank discardable cards cleanly.
+
+    Priority:
+      0. Purple Seal (ONLY when consumable slot space is available)
+      1. Mail-In Rebate / Castle discard-value cards
+      2. Plain unenhanced junk cards (lowest rank first)
+      3. Minor non-protected enhanced/edition cards
+    """
+    has_mail = state.has_joker("j_mail") and state.current_round.mail_rank
+    has_castle = state.has_joker("j_castle") and state.current_round.castle_suit
+
+    safe = [
+        c
+        for c in pool
+        if not c.forced_selection and not _is_value_hold_card(c, has_baron, has_shoot_moon)
+    ]
+
+    def _priority(c: CardModel) -> tuple[int, int, int]:
+        if c.seal == "Purple" and not c.debuff and free_cons_slots > 0:
+            return (0, c.effective_rank_id(), c.index)
+        if has_mail and c.rank == state.current_round.mail_rank and not c.debuff:
+            return (1, c.effective_rank_id(), c.index)
+        if has_castle and state.current_round.castle_suit and c.matches_suit(state.current_round.castle_suit) and not c.debuff:
+            return (1, c.effective_rank_id(), c.index)
+        if not c.enhancement and not c.edition and not c.seal:
+            return (2, c.effective_rank_id(), c.index)
+        return (3, c.effective_rank_id(), c.index)
+
+    safe.sort(key=_priority)
+    return safe[:max_draws]
 
 
 def _joker_discard_alerts(state: GameStateModel) -> list[str]:
@@ -79,12 +121,13 @@ def _joker_discard_alerts(state: GameStateModel) -> list[str]:
 
 
 def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
-    """Compute exact draw odds (value-card fishing + poker hand draws) from unordered `deck_remaining`."""
+    """Compute exact draw odds (value fishing, core pair-up & poker hand draws) from unordered `deck_remaining`."""
     hand = state.hand.cards
     deck = state.deck_remaining.cards
     discards_left = state.current_round.discards_left
     n_deck = len(deck)
     max_discard = min(state.hand.highlighted_limit or 5, len(hand), n_deck)
+    free_cons_slots = max(0, (state.consumables.limit or 2) - state.consumables.count)
 
     special_in_deck = {
         "steel": sum(1 for c in deck if c.enhancement == "m_steel"),
@@ -110,78 +153,134 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
     has_shoot_moon = state.has_joker("j_shoot_the_moon")
     target_flush_len = 4 if four_fingers else 5
 
-    # Detect whether player is deep into a High Card / Pair scaling build (so Lv.1 Flush draws don't drown out fishing)
     def _hand_lv(name: str) -> int:
         hs = state.poker_hands.get(name)
         return hs.level if hs else 1
 
-    low_hand_build = max(_hand_lv("High Card"), _hand_lv("Pair")) >= 5 and max(
-        _hand_lv("Flush"), _hand_lv("Straight")
-    ) <= 2
+    def _hand_power(name: str) -> float:
+        hs = state.poker_hands.get(name)
+        return (hs.chips * hs.mult) if hs else 0.0
+
+    # Robust build detection: compare level lead (>=4) or base chips*mult dominance (>=1.5x)
+    low_lv = max(_hand_lv("High Card"), _hand_lv("Pair"))
+    five_lv = max(_hand_lv("Flush"), _hand_lv("Straight"))
+    low_power = max(_hand_power("High Card"), _hand_power("Pair"))
+    five_power = max(_hand_power("Flush"), _hand_power("Straight"))
+    low_hand_build = (low_lv >= five_lv + 4) or (low_lv >= 5 and five_power > 0 and low_power >= 1.5 * five_power)
 
     plans: list[dict[str, Any]] = []
+    hand_ranks = Counter(c.rank for c in hand if c.rank and not c.is_stone and not c.hidden)
+    deck_ranks = Counter(dc.rank for dc in deck if dc.rank and not dc.is_stone)
 
-    # 1. High-ante Value-Card Fishing (digging for Steel, Blue Seal, Purple Seal, Glass, Baron Kings, Moon Queens)
-    junk_cards = [
-        c for c in hand if not c.forced_selection and not _is_value_hold_card(c, has_baron, has_shoot_moon)
-    ]
-    # Also include Purple Seals at the front of discard candidates so discarding digs + generates Tarots!
-    purple_in_hand = [c for c in hand if c.seal == "Purple" and not c.debuff and not c.forced_selection]
-    dig_pool = purple_in_hand + [c for c in junk_cards if c not in purple_in_hand]
-    dig_draws = min(max_discard, len(dig_pool))
+    # 1. High-ante Value-Card Fishing (Steel, Blue/Purple Seal, Glass, Baron Kings, Moon Queens)
+    dig_discards = _select_safe_discards(
+        hand,
+        max_discard,
+        state,
+        has_baron=has_baron,
+        has_shoot_moon=has_shoot_moon,
+        free_cons_slots=free_cons_slots,
+    )
+    dig_draws = len(dig_discards)
 
     if dig_draws > 0:
-        fishing_targets: list[tuple[str, int, int]] = []
+        fishing_targets: list[tuple[str, int]] = []
         if has_baron:
             kings_left = sum(1 for dc in deck if dc.effective_rank_id() == 13)
             if kings_left > 0:
-                fishing_targets.append(("Baron King", kings_left, 3))
+                fishing_targets.append(("Baron King", kings_left))
         if has_shoot_moon:
             queens_left = sum(1 for dc in deck if dc.effective_rank_id() == 12)
             if queens_left > 0:
-                fishing_targets.append(("Shoot the Moon Queen", queens_left, 3))
+                fishing_targets.append(("Shoot the Moon Queen", queens_left))
         if special_in_deck.get("steel", 0) > 0:
-            fishing_targets.append(("Steel card", special_in_deck["steel"], 2))
+            fishing_targets.append(("Steel", special_in_deck["steel"]))
         if special_in_deck.get("blue_seal", 0) > 0:
-            fishing_targets.append(("Blue Seal", special_in_deck["blue_seal"], 2))
+            fishing_targets.append(("Blue Seal", special_in_deck["blue_seal"]))
         if special_in_deck.get("glass", 0) > 0:
-            fishing_targets.append(("Glass card", special_in_deck["glass"], 2))
-        if special_in_deck.get("purple_seal", 0) > 0:
-            fishing_targets.append(("Purple Seal", special_in_deck["purple_seal"], 1))
+            fishing_targets.append(("Glass", special_in_deck["glass"]))
+        if special_in_deck.get("purple_seal", 0) > 0 and free_cons_slots > 0:
+            fishing_targets.append(("Purple Seal", special_in_deck["purple_seal"]))
 
-        # Combined "any key value card" draw probability if multiple types exist
         key_deck_count = sum(
             1
             for dc in deck
             if dc.enhancement in ("m_steel", "m_glass")
-            or dc.seal in ("Blue", "Purple")
+            or dc.seal == "Blue"
+            or (dc.seal == "Purple" and free_cons_slots > 0)
             or (has_baron and dc.effective_rank_id() == 13)
             or (has_shoot_moon and dc.effective_rank_id() == 12)
         )
         if key_deck_count > 0:
             p_any = _hypergeom_at_least(n_deck, key_deck_count, dig_draws, 1)
             if p_any >= 0.15:
-                breakdown = ", ".join(f"{name}:{cnt}" for name, cnt, _ in fishing_targets[:4])
+                breakdown = ", ".join(f"{name}:{cnt}" for name, cnt in fishing_targets[:4])
+                discard_set = {id(c) for c in dig_discards}
                 plans.append(
                     {
                         "kind": "value_fish",
                         "target": f"Dig for value card ({breakdown}; {key_deck_count}/{n_deck} outs)",
-                        "keep_indices": [c.index for c in hand if c not in dig_pool[:dig_draws]],
-                        "suggested_discard_indices": [c.index for c in dig_pool[:dig_draws]],
+                        "keep_indices": [c.index for c in hand if id(c) not in discard_set],
+                        "suggested_discard_indices": [c.index for c in dig_discards],
                         "prob_next_discard": p_any,
                         "_priority": 3 if (low_hand_build or has_baron or special_in_deck.get("steel", 0) >= 2) else 1,
                     }
                 )
 
-    # 2. Flush draw plans
+    # 2. Pair-up unpaired high-value enhanced singletons (e.g. Glass / Red Seal / Polychrome card!)
+    core_singletons = [
+        c
+        for c in hand
+        if not c.debuff
+        and not c.hidden
+        and not c.is_stone
+        and c.rank
+        and hand_ranks.get(c.rank, 0) == 1
+        and (c.enhancement == "m_glass" or c.seal == "Red" or c.edition == "polychrome")
+    ]
+    for core_c in core_singletons[:2]:
+        outs = deck_ranks.get(core_c.rank, 0)
+        if outs >= 1:
+            safe_drops = _select_safe_discards(
+                [c for c in hand if c is not core_c],
+                max_discard,
+                state,
+                has_baron=has_baron,
+                has_shoot_moon=has_shoot_moon,
+                free_cons_slots=free_cons_slots,
+            )
+            if safe_drops:
+                p_pair = _hypergeom_at_least(n_deck, outs, len(safe_drops), 1)
+                if p_pair >= 0.12:
+                    drop_ids = {id(c) for c in safe_drops}
+                    plans.append(
+                        {
+                            "kind": "pair_up_core",
+                            "target": f"Pair up core {core_c.short_label()} ({outs}/{n_deck} '{core_c.rank}' outs)",
+                            "keep_indices": [c.index for c in hand if id(c) not in drop_ids],
+                            "suggested_discard_indices": [c.index for c in safe_drops],
+                            "prob_next_discard": p_pair,
+                            "_priority": 3 if _hand_lv("Pair") >= 3 else 2,
+                        }
+                    )
+
+    # 3. Flush draw plans (using safe discard ranking — never sacrifices Steel/Blue Seal!)
     flush_lv = _hand_lv("Flush")
     suits_to_check = ["H", "S"] if smeared else ["H", "D", "C", "S"]
     for s in suits_to_check:
         keep = [c for c in hand if c.matches_suit(s, smeared=smeared)]
         need = target_flush_len - len(keep)
         if 1 <= need <= 2:
-            drop_candidates = [c for c in hand if c not in keep and not c.forced_selection]
-            draws = min(max_discard, len(drop_candidates))
+            keep_ids = {id(c) for c in keep}
+            safe_drops = _select_safe_discards(
+                [c for c in hand if id(c) not in keep_ids],
+                max_discard,
+                state,
+                has_baron=has_baron,
+                has_shoot_moon=has_shoot_moon,
+                free_cons_slots=free_cons_slots,
+            )
+            draws = len(safe_drops)
             outs_in_deck = sum(1 for dc in deck if dc.matches_suit(s, smeared=smeared))
             p_one = _hypergeom_at_least(n_deck, outs_in_deck, draws, need)
             if p_one >= 0.12:
@@ -190,18 +289,19 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
                     if (smeared and s == "H")
                     else ("Black (♠/♣)" if (smeared and s == "S") else SUIT_SYMBOLS.get(s, s))
                 )
+                drop_ids = {id(c) for c in safe_drops}
                 plans.append(
                     {
                         "kind": "poker_hand",
                         "target": f"{label} Flush Lv.{flush_lv} (need {need}, {outs_in_deck}/{n_deck} outs)",
-                        "keep_indices": [c.index for c in keep],
-                        "suggested_discard_indices": [c.index for c in drop_candidates[:draws]],
+                        "keep_indices": [c.index for c in hand if id(c) not in drop_ids],
+                        "suggested_discard_indices": [c.index for c in safe_drops],
                         "prob_next_discard": p_one,
                         "_priority": 0 if low_hand_build else 2,
                     }
                 )
 
-    # 3. Straight draw plans (4-card draws needing 1 rank)
+    # 4. Straight draw plans (4-card draws needing 1 rank, using safe discard ranking)
     straight_lv = _hand_lv("Straight")
     target_str_len = 4 if four_fingers else 5
     hand_rank_map: dict[int, CardModel] = {}
@@ -225,15 +325,25 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
             outs = deck_rank_id_counts.get(req_r, 0)
             if outs > 0:
                 keep_cards = list({id(hand_rank_map[r]): hand_rank_map[r] for r in have_r}.values())
-                drop = [c for c in hand if c not in keep_cards and not c.forced_selection]
-                draws = min(max_discard, len(drop))
-                p_str = _hypergeom_at_least(n_deck, outs, draws, 1)
+                keep_ids = {id(c) for c in keep_cards}
+                safe_drops = _select_safe_discards(
+                    [c for c in hand if id(c) not in keep_ids],
+                    max_discard,
+                    state,
+                    has_baron=has_baron,
+                    has_shoot_moon=has_shoot_moon,
+                    free_cons_slots=free_cons_slots,
+                )
+                if not safe_drops:
+                    continue
+                p_str = _hypergeom_at_least(n_deck, outs, len(safe_drops), 1)
                 r_label = {1: "A", 14: "A", 13: "K", 12: "Q", 11: "J", 10: "T"}.get(req_r, str(req_r))
+                drop_ids = {id(c) for c in safe_drops}
                 cand_plan = {
                     "kind": "poker_hand",
                     "target": f"Straight Lv.{straight_lv} needing '{r_label}' ({outs}/{n_deck} outs)",
-                    "keep_indices": sorted(c.index for c in keep_cards),
-                    "suggested_discard_indices": [c.index for c in drop[:draws]],
+                    "keep_indices": [c.index for c in hand if id(c) not in drop_ids],
+                    "suggested_discard_indices": [c.index for c in safe_drops],
                     "prob_next_discard": p_str,
                     "_priority": 0 if low_hand_build else 2,
                 }
@@ -243,24 +353,30 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
     if best_straight_plan and best_straight_plan["prob_next_discard"] >= 0.15:
         plans.append(best_straight_plan)
 
-    # 4. Rank set improvement (Pairs / Trips -> Trips / Full House / 4oaK)
-    hand_ranks = Counter(c.rank for c in hand if c.rank and not c.is_stone and not c.hidden)
-    deck_ranks = Counter(dc.rank for dc in deck if dc.rank and not dc.is_stone)
+    # 5. Rank set improvement (Pairs / Trips -> Trips / Full House / 4oaK)
     for r, cnt in hand_ranks.most_common(3):
         outs = deck_ranks.get(r, 0)
         if cnt >= 2 and outs >= 1:
-            keep = [c for c in hand if c.rank == r]
-            drop = [c for c in hand if c.rank != r and not c.forced_selection]
-            draws = min(max_discard, len(drop))
-            p_hit_1 = _hypergeom_at_least(n_deck, outs, draws, 1)
+            safe_drops = _select_safe_discards(
+                [c for c in hand if c.rank != r],
+                max_discard,
+                state,
+                has_baron=has_baron,
+                has_shoot_moon=has_shoot_moon,
+                free_cons_slots=free_cons_slots,
+            )
+            if not safe_drops:
+                continue
+            p_hit_1 = _hypergeom_at_least(n_deck, outs, len(safe_drops), 1)
             next_name = "Three of a Kind / Full House" if cnt == 2 else "Four of a Kind"
             if p_hit_1 >= 0.15:
+                drop_ids = {id(c) for c in safe_drops}
                 plans.append(
                     {
                         "kind": "poker_hand",
                         "target": f"Improve {cnt}x '{r}' -> {next_name} ({outs}/{n_deck} outs)",
-                        "keep_indices": [c.index for c in keep],
-                        "suggested_discard_indices": [c.index for c in drop[:draws]],
+                        "keep_indices": [c.index for c in hand if id(c) not in drop_ids],
+                        "suggested_discard_indices": [c.index for c in safe_drops],
                         "prob_next_discard": p_hit_1,
                         "_priority": 1 if low_hand_build else 2,
                     }

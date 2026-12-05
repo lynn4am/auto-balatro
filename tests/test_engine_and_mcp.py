@@ -494,3 +494,145 @@ async def test_shop_full_slot_joker_swap_simulation(monkeypatch):
     # With 5 steel cards (X2.0) copied by Blueprint (X2.0 * X2.0 = X4.0) vs +10 copied (+20), Steel Joker crushes +10!
     assert comp["optimal_score_delta"] > 0
     assert comp["optimal_score_ratio"] > 2.0
+
+
+def test_hanging_chad_exact_hand_order_and_reorder_lethal():
+    # Plain 9♣ at index 0, Glass Red Seal 9♦ at index 1 + Hanging Chad!
+    # Un-reordered [0, 1]: 9♣ triggers 3x, 9♦(glass/RedSeal) triggers 2x (x4 mult)
+    # Reordered [1, 0]: 9♦(glass/RedSeal) triggers 4x (x16 mult -> 4x score!)
+    hand = [
+        make_card(0, "9", "C"),
+        make_card(1, "9", "D", enhancement="m_glass", seal="Red"),
+        make_card(2, "2", "H"),
+    ]
+    jokers = [make_joker(0, "j_hanging_chad", "Hanging Chad", ability={"extra": 2})]
+    state = GameStateModel(
+        bridge_schema_version=3,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        poker_hands={"Pair": PokerHandStats(level=10, chips=150, mult=11)},
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_big", name="Big Blind", chips_target=25000)),
+        hand=CardAreaModel(count=3, limit=8, highlighted_limit=5, cards=hand),
+        jokers=CardAreaModel(count=1, limit=5, cards=jokers),
+    )
+
+    ctx = build_advice_context(state, top_k=3)
+    top = ctx["top_plays"][0]
+    assert top["indices"] == [0, 1]
+    assert top["lethal"] is False  # Current order misses 25,000 (~8,272)
+    assert top["requires_hand_rearrange"] is True
+    assert top["reordered_lethal"] is True  # Reordered hits ~34,672 (> 4x!)
+    assert top["reordered_score"] > top["exact_score"] * 3.5
+    assert top["recommended_hand_order"][:2] == [1, 0]
+    assert ctx["hand_reorder_opportunity"]["reordered_score"] == top["reordered_score"]
+
+
+@pytest.mark.asyncio
+async def test_drivers_license_fallback_and_stale_bridge_warning(monkeypatch):
+    # Driver's License with NO driver_tally (e.g. Shop preview), but 17 enhanced cards in full_deck_summary -> X3!
+    summary = FullDeckSummaryModel(
+        total_cards=48,
+        enhancement_counts={"m_steel": 10, "m_glass": 4, "m_gold": 3},
+    )
+    played = [make_card(0, "A", "S"), make_card(1, "A", "H")]
+    dl_joker = make_joker(0, "j_drivers_license", "Driver's License", ability={"extra": 3})
+    state_stale = GameStateModel(
+        bridge_schema_version=1,  # older bridge!
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        hand=CardAreaModel(count=2, limit=8, cards=played),
+        jokers=CardAreaModel(count=1, limit=5, cards=[dl_joker]),
+        full_deck_summary=summary,
+    )
+    # Pair base: (10+11+11)=32 chips, 2 mult * 3 (Driver's License) = 6 mult => 192
+    assert score_play(state_stale, played, []).total_score == 192
+
+    class FakeOldBridge(BalatroBridgeClient):
+        async def get_state(self, include_hidden: bool = False) -> GameStateModel:
+            return state_stale
+
+    monkeypatch.setattr(mcp_mod, "_client", FakeOldBridge(AutoBalatroConfig()))
+    pkt = await mcp_mod.balatro_get_advice_context(top_k=2)
+    assert "stale_bridge_warning" in pkt
+
+
+def test_low_hand_build_lv4_flush_protected_discards_and_core_pair_up():
+    # Pair Lv.62 with stray Flush Lv.4!
+    # Protected cards at low indices (0, 1) must NEVER be suggested for discard!
+    hand = [
+        make_card(0, "5", "H", enhancement="m_steel", seal="Red"),  # PROTECTED
+        make_card(1, "3", "S", seal="Blue"),  # PROTECTED
+        make_card(2, "9", "D", enhancement="m_glass", seal="Red"),  # CORE SINGLETON -> pair up!
+        make_card(3, "4", "H"),
+        make_card(4, "6", "H"),
+        make_card(5, "8", "H"),
+        make_card(6, "2", "C"),
+        make_card(7, "7", "D"),
+    ]
+    deck = (
+        [make_card(i, "9", "C") for i in range(3)]
+        + [make_card(10 + i, "K", "H", enhancement="m_steel") for i in range(5)]
+        + [make_card(20 + i, "Q", "S") for i in range(12)]
+    )
+    state = GameStateModel(
+        bridge_schema_version=3,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        current_round=CurrentRoundModel(discards_left=3, discards_used=0),
+        poker_hands={
+            "Pair": PokerHandStats(level=62, chips=925, mult=63),
+            "Flush": PokerHandStats(level=4, chips=80, mult=10),
+            "Straight": PokerHandStats(level=1, chips=30, mult=4),
+        },
+        hand=CardAreaModel(count=8, limit=8, highlighted_limit=5, cards=hand),
+        deck_remaining=CardAreaModel(count=len(deck), cards=deck),
+    )
+
+    outs = compute_discard_outs(state)
+    kinds = [p["kind"] for p in outs["plans"]]
+    assert "pair_up_core" in kinds
+    assert outs["plans"][0]["kind"] in ("value_fish", "pair_up_core")
+    # Verify NO plan ever recommends discarding index 0 (Steel/RedSeal), 1 (BlueSeal), or 2 (Glass/RedSeal)!
+    for plan in outs["plans"]:
+        for protected_idx in (0, 1, 2):
+            assert protected_idx not in plan["suggested_discard_indices"]
+
+
+def test_glass_preservation_lethal_and_full_consumable_slot_warnings():
+    hand = [
+        make_card(0, "A", "S", enhancement="m_glass"),
+        make_card(1, "A", "H", enhancement="m_glass"),
+        make_card(2, "K", "S"),
+        make_card(3, "K", "H"),
+        make_card(4, "5", "C", seal="Blue"),
+        make_card(5, "4", "D", seal="Purple"),
+    ]
+    full_cons = [
+        CardModel(index=0, key="c_hermit", set="Tarot", name="The Hermit"),
+        CardModel(index=1, key="c_fool", set="Tarot", name="The Fool"),
+    ]
+    state = GameStateModel(
+        bridge_schema_version=3,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        current_round=CurrentRoundModel(hands_left=3, discards_left=2, chips_scored=0),
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_small", name="Small Blind", chips_target=1000)),
+        poker_hands={"Pair": PokerHandStats(level=10, chips=150, mult=11)},
+        hand=CardAreaModel(count=6, limit=8, highlighted_limit=5, cards=hand),
+        consumables=CardAreaModel(count=2, limit=2, cards=full_cons),
+    )
+
+    ctx = build_advice_context(state, top_k=4)
+    # Top raw score is Pair of Glass Aces (2 glass cards, shatter warning present)
+    assert ctx["top_plays"][0]["glass_cards_played"] == 2
+    assert any("Glass shatter risk: 2 card(s) @ 25%" in n for n in ctx["top_plays"][0]["rng_notes"])
+    # Value-maximizing lethal line chooses the 0-Glass Pair of Kings (1870 >= 1000)!
+    assert ctx["value_maximizing_lethal_play"]["glass_cards_played"] == 0
+    assert ctx["value_maximizing_lethal_play"]["indices"] == [2, 3]
+    # Consumable slots are FULL (2/2) -> Blue Seal planets capped to 0 and warnings emitted!
+    assert ctx["value_maximizing_lethal_play"]["blue_seal_planet_if_lethal"] == 0
+    notes_joined = " ".join(ctx.get("tactical_notes", []))
+    assert "FULL (2/2)" in notes_joined and "Blue Seal" in notes_joined and "Purple Seal" in notes_joined

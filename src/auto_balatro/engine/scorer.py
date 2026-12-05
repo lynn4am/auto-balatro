@@ -67,6 +67,7 @@ class ScoreResult:
     rng_notes: list[str] = field(default_factory=list)
     end_of_round_gold_dollars: int = 0
     blue_seal_triggers: int = 0
+    glass_cards_played: int = 0
 
 
 @dataclass(slots=True)
@@ -85,8 +86,13 @@ class ScoringContext:
     mime_count: int
     baseball_count: int
     has_observatory: bool
+    has_hanging_chad: bool
+    has_photograph: bool
+    has_played_order_joker: bool
+    has_held_order_joker: bool
     steel_deck_count: int
     stone_deck_count: int
+    enhanced_deck_count: int
     stencil_xmult: float
 
 
@@ -126,6 +132,12 @@ def _deck_enhancement_count(state: GameStateModel, enh_key: str) -> int:
     )
 
 
+def _deck_total_enhanced_count(state: GameStateModel) -> int:
+    if state.full_deck_summary is not None:
+        return sum(int(v) for v in state.full_deck_summary.enhancement_counts.values())
+    return sum(1 for c in (*state.hand.cards, *state.deck_remaining.cards) if c.enhancement)
+
+
 def build_scoring_context(
     state: GameStateModel,
     jokers_override: list[CardModel] | None = None,
@@ -141,6 +153,33 @@ def build_scoring_context(
     stencil_copies = sum(1 for j in jokers if j.key == "j_stencil")
     stencil_xmult = float(max(1, joker_limit - len(jokers) + stencil_copies))
 
+    has_chad = "j_hanging_chad" in active_keys
+    has_photo = "j_photograph" in active_keys
+    has_played_order = has_chad or has_photo or bool(
+        active_keys
+        & {
+            "j_sock_and_buskin",
+            "j_hack",
+            "j_dusk",
+            "j_seltzer",
+            "j_triboulet",
+            "j_ancient",
+            "j_idol",
+            "j_bloodstone",
+            "j_smiley",
+            "j_fibonacci",
+            "j_even_steven",
+            "j_scholar",
+            "j_walkie_talkie",
+            "j_onyx_agate",
+            "j_greedy_joker",
+            "j_lusty_joker",
+            "j_wrathful_joker",
+            "j_gluttenous_joker",
+        }
+    )
+    has_held_order = bool(active_keys & {"j_shoot_the_moon", "j_raised_fist", "j_baron", "j_mime"})
+
     return ScoringContext(
         jokers=jokers,
         resolved_jokers=resolved_jokers,
@@ -154,8 +193,13 @@ def build_scoring_context(
         mime_count=sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_mime"),
         baseball_count=sum(1 for rj in resolved_jokers if rj is not None and rj.key == "j_baseball"),
         has_observatory="v_observatory" in state.run.used_vouchers,
+        has_hanging_chad=has_chad,
+        has_photograph=has_photo,
+        has_played_order_joker=has_played_order,
+        has_held_order_joker=has_held_order,
         steel_deck_count=_deck_enhancement_count(state, "m_steel"),
         stone_deck_count=_deck_enhancement_count(state, "m_stone"),
+        enhanced_deck_count=_deck_total_enhanced_count(state),
         stencil_xmult=stencil_xmult,
     )
 
@@ -259,9 +303,12 @@ def score_play(
     # =========================================================================
     # PHASE 1: Played Scoring Cards (left-to-right)
     # =========================================================================
+    glass_cards_played = 0
     for sc_idx, sc in enumerate(scoring_cards):
         if sc.debuff or sc.hidden:
             continue
+        if sc.enhancement == "m_glass":
+            glass_cards_played += 1
 
         retriggers = 1 + (1 if sc.seal == "Red" else 0)
         rank_id = sc.effective_rank_id()
@@ -566,7 +613,9 @@ def score_play(
                     mult *= xm
                     ev_mult *= xm
             elif jk == "j_drivers_license":
-                if int(ab.get("driver_tally") or 0) >= 16:
+                raw_tally = ab.get("driver_tally")
+                enh_n = int(raw_tally) if isinstance(raw_tally, (int, float)) else ctx.enhanced_deck_count
+                if enh_n >= 16:
                     xm = _extra_num(rj, default=3.0)
                     mult *= xm
                     ev_mult *= xm
@@ -615,6 +664,10 @@ def score_play(
         total = int(math.floor(chips * mult))
         ev_total = int(math.floor(chips * ev_mult))
 
+    if glass_cards_played > 0:
+        shatter_pct = min(100, int(round((prob_norm / 4.0) * 100)))
+        rng_notes.append(f"Glass shatter risk: {glass_cards_played} card(s) @ {shatter_pct}% each (once per card)")
+
     return ScoreResult(
         allowed=True,
         hand_type=hand_type,
@@ -627,6 +680,7 @@ def score_play(
         rng_notes=rng_notes,
         end_of_round_gold_dollars=end_gold_dollars,
         blue_seal_triggers=blue_seals,
+        glass_cards_played=glass_cards_played,
     )
 
 
@@ -688,6 +742,10 @@ def _extract_generic_x_mult(rj: CardModel, ctx: ScoringContext | None = None) ->
         tally = ab.get("steel_tally")
         steel_n = int(tally) if isinstance(tally, (int, float)) else (ctx.steel_deck_count if ctx else 0)
         return 1.0 + _extra_num(rj, default=0.2) * steel_n if steel_n > 0 else 1.0
+    if rj.key == "j_drivers_license":
+        raw_tally = ab.get("driver_tally")
+        enh_n = int(raw_tally) if isinstance(raw_tally, (int, float)) else (ctx.enhanced_deck_count if ctx else 0)
+        return _extra_num(rj, default=3.0) if enh_n >= 16 else 1.0
     for k in ("x_mult", "caino_xmult"):
         v = ab.get(k)
         if isinstance(v, (int, float)) and v > 1.0:
@@ -849,13 +907,82 @@ def suggest_optimal_joker_order(
     return None
 
 
+def _order_held_cards_optimal(cur_held: list[CardModel]) -> list[CardModel]:
+    """Order held cards left-to-right: plain +Mult triggers (Queens/lowest) < Steel Queens < Steel/Baron Kings."""
+    def _tier(c: CardModel) -> tuple[int, int]:
+        is_steel = c.enhancement == "m_steel"
+        is_king = c.effective_rank_id() == 13
+        is_queen = c.effective_rank_id() == 12
+        if is_steel and is_queen:
+            return (1, c.index)
+        if is_steel or is_king:
+            return (2, c.index)
+        return (0, c.index)
+
+    return sorted(cur_held, key=_tier)
+
+
+def _played_card_trigger_weight(c: CardModel, ctx: ScoringContext) -> tuple[int, int, int]:
+    """Fast O(1) priority for placing high-leverage card first under Hanging Chad / Photograph."""
+    x_power = 0
+    if c.enhancement == "m_glass":
+        x_power += 4
+    if c.edition == "polychrome":
+        x_power += 3
+    if c.seal == "Red":
+        x_power += 2
+    if ctx.has_photograph and c.is_face(ctx.pareidolia):
+        x_power += 4
+    add_power = (2 if c.edition == "holo" else 0) + (1 if c.enhancement == "m_mult" else 0)
+    return (x_power, add_power, c.effective_rank_id())
+
+
+def fast_reorder_score_probe(
+    state: GameStateModel,
+    played: list[CardModel],
+    held: list[CardModel],
+    ctx: ScoringContext,
+) -> int:
+    """O(k) fast score probe to catch reorder-dependent lethal plays during 1,585-subset sweeps."""
+    opt_held = _order_held_cards_optimal(held) if (ctx.has_held_order_joker or any(c.enhancement == "m_steel" for c in held)) else held
+    held_changed = [c.index for c in opt_held] != [c.index for c in held]
+
+    best = 0
+    if len(played) >= 2 and (ctx.has_hanging_chad or ctx.has_photograph):
+        # Put highest multiplicative/retrigger card in slot 0 (Hanging Chad / Photograph anchor!)
+        top_card = max(played, key=lambda c: _played_card_trigger_weight(c, ctx))
+        rest = [c for c in played if c is not top_card]
+        cand = [top_card] + rest
+        if [c.index for c in cand] != [c.index for c in played] or held_changed:
+            best = max(best, score_play(state, cand, opt_held, ctx=ctx).total_score)
+
+    if len(played) >= 2 and any(c.enhancement == "m_glass" or c.edition == "polychrome" for c in played):
+        cand_std = sorted(
+            played,
+            key=lambda c: (
+                2 if (c.enhancement == "m_glass" or c.edition == "polychrome") else (0 if (c.enhancement == "m_mult" or c.edition == "holo") else 1),
+                c.index,
+            ),
+        )
+        if [c.index for c in cand_std] != [c.index for c in played] or held_changed:
+            best = max(best, score_play(state, cand_std, opt_held, ctx=ctx).total_score)
+    elif held_changed:
+        best = max(best, score_play(state, played, opt_held, ctx=ctx).total_score)
+
+    return best
+
+
 def suggest_optimal_hand_order(
     state: GameStateModel,
     played_indices: list[int],
     *,
     ctx: ScoringContext | None = None,
 ) -> tuple[list[int], ScoreResult] | None:
-    """Check if rearranging `G.hand` (+Mult left of XMult in both played & held cards) yields higher score."""
+    """Exact permutation search over `cur_played` (<=5! = 120 perms, <0.3ms) + optimal held order.
+
+    Handles Hanging Chad, Photograph, Red Seal, Glass/Polychrome vs +Mult, Shoot the Moon, Raised Fist,
+    and Baron/Steel interactions without relying on brittle static sort weights.
+    """
     hand = state.hand.cards
     if len(hand) <= 1:
         return None
@@ -867,26 +994,45 @@ def suggest_optimal_hand_order(
     cur_played = [c for c in hand if c.index in played_set]
     cur_held = [c for c in hand if c.index not in played_set]
     cur_res = score_play(state, cur_played, cur_held, ctx=ctx)
-
-    opt_played = sorted(
-        cur_played,
-        key=lambda c: (
-            2
-            if (c.enhancement == "m_glass" or c.edition == "polychrome")
-            else (0 if (c.enhancement == "m_mult" or c.edition == "holo") else 1),
-            c.index,
-        ),
-    )
-    opt_held = sorted(
-        cur_held,
-        key=lambda c: (1 if (c.enhancement == "m_steel" or c.effective_rank_id() == 13) else 0, c.index),
-    )
-
-    opt_res = score_play(state, opt_played, opt_held, ctx=ctx)
-    if opt_res.total_score <= cur_res.total_score:
+    if not cur_res.allowed:
         return None
 
-    new_hand_order = [c.index for c in opt_played] + [c.index for c in opt_held]
+    opt_held = _order_held_cards_optimal(cur_held)
+
+    # Check if played-card permutation can change score at all
+    played_sensitive = len(cur_played) > 1 and (
+        ctx.has_played_order_joker
+        or any(
+            c.enhancement in ("m_glass", "m_mult", "m_lucky")
+            or c.edition in ("polychrome", "holo")
+            or c.seal == "Red"
+            for c in cur_played
+        )
+    )
+
+    best_score = cur_res.total_score
+    best_res = cur_res
+    best_played = cur_played
+
+    if played_sensitive and len(cur_played) <= 5:
+        for perm in itertools.permutations(cur_played):
+            cand_played = list(perm)
+            res = score_play(state, cand_played, opt_held, ctx=ctx)
+            if res.total_score > best_score:
+                best_score = res.total_score
+                best_res = res
+                best_played = cand_played
+    else:
+        res_h = score_play(state, cur_played, opt_held, ctx=ctx)
+        if res_h.total_score > best_score:
+            best_score = res_h.total_score
+            best_res = res_h
+
+    if best_score <= cur_res.total_score:
+        return None
+
+    # Build minimal valid full-hand permutation preserving relative left-to-right order of best_played & opt_held
+    new_hand_order = [c.index for c in best_played] + [c.index for c in opt_held]
     if new_hand_order == [c.index for c in hand]:
         return None
-    return new_hand_order, opt_res
+    return new_hand_order, best_res
