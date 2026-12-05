@@ -43,21 +43,22 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep-dive internals, scorin
   - Requires only [lovely-injector](https://github.com/ethangreen-dev/lovely-injector)—no `Steamodded` installation needed (while remaining compatible if you already use `Steamodded`).
   - **100% Vanilla Experience**: Preserves your audio, CRT shaders, VSync, and game speed untouched.
   - **Fair-Play Information Firewall**: Reads live scaling Joker counters and your currently highlighted hand cards in `<2ms`, while canonically sorting `G.deck` remaining cards and masking face-down cards (`facing == "back"`) so hidden draw order is never leaked.
-- **Deterministic Tactical Engine (`~4–12ms`, Zero LLM Mental Arithmetic)**
-  - Evaluates all legal 1–5 card plays (100% exhaustive up to 12-card Turtle Bean hands, plus structure-aware generation for mega-hands) per Balatro `1.0.1o`'s 5-phase scoring pipeline (Four Fingers, Shortcut, Splash, Stone/Wild/Glass/Steel cards, Steel/Stone Joker dynamic tallies, Red Seals, Hanging Chad / Photograph / Mime / Baron retriggers, Blueprint / Brainstorm chains, Baseball Card, Observatory, Plasma Deck, and Boss Blind rules).
-  - Surfaces **left-to-right Joker & hand card ordering optimizations**, **value-maximizing lethal plays** (preserving Gold Cards or Blue Seals), unordered **`deck_summary`** across Shop/Pack phases, and **The Fool** (`last_tarot_planet`) memory.
+- **Deterministic Tactical Engine (`~4–15ms`, Zero LLM Mental Arithmetic)**
+  - Evaluates all legal 1–5 card plays (100% exhaustive up to 12-card Turtle Bean hands, plus structure-aware generation for mega-hands) per Balatro `1.0.1o`'s 5-phase scoring pipeline (Four Fingers, Shortcut, Splash, Stone/Wild/Glass/Steel cards, Steel/Stone/Throwback/Driver's License tallies, Red Seals, Hanging Chad / Photograph / Mime / Baron retriggers, `blueprint_compat`-aware Blueprint / Brainstorm chains, exact Blackboard empty-hand & Stone semantics, `context.before` scaling/reset tracking for Obelisk / Ride the Bus / Green Joker / Spare Trousers / Square / Runner / Wee / Vampire, Baseball Card, Observatory, Plasma Deck, and Boss Blind rules & hazard warnings).
+  - Surfaces **left-to-right Joker & exact `k!` hand card ordering optimizations**, **multi-hand pace tracking**, **value-maximizing lethal plays** (protecting scarce Glass cards, Gold Cards, and Blue Seals), **deterministic `smart_pause_triggers`**, unordered **`deck_summary`** across Shop/Pack/Blind-Select phases, and **The Fool** (`last_tarot_planet`) memory.
   - Computes exact **hypergeometric discard probabilities** for both poker-hand draws and high-ante **value-card fishing** (Steel, Blue/Purple Seals, Glass, Baron Kings), Joker discard alerts (`Trading Card`, `Burnt Joker`, `Mail-In Rebate`, `Ramen`, `Yorick`), and **`$5`–`$25` interest budgets**.
-- **Advisor-First MCP Tool Hierarchy**
-  - `balatro_get_advice_context` *(Read-only)*: Single-call tactical briefing with pre-ranked plays, lethal checks, `WIN_SCREEN` detection, Standard Pack card labels, and draw odds.
+  - **Self-Healing Score Audit**: Automatically compares deterministic pre-play predictions against live settled round chips after every `play` action, surfacing `score_audit_mismatch` (and logging anonymized diagnostics) if a `>1%` non-RNG divergence is ever observed.
+- **Advisor-First MCP Tool Hierarchy & Checkpointed Autopilot UX**
+  - `balatro_get_advice_context` *(Read-only)*: Single-call tactical briefing with pre-ranked plays, lethal checks, `multi_hand_pace`, `smart_pause_triggers`, `can_reroll_boss`, `WIN_SCREEN` detection, Standard Pack card labels, and draw odds.
   - `balatro_simulate_play` *(Read-only)*: Exact what-if simulator supporting both live hands and Shop/Buffoon-Pack full-slot Joker swap comparisons (`replace_joker_index` + auto-synthesized representative hands).
-  - `balatro_highlight_suggestion` *(Non-destructive UI cue)*: Visually pops up recommended cards inside your live Balatro hand (triggering Balatro's native HUD preview) while leaving the Play/Discard click to you.
-  - `balatro_execute_action` *(Opt-in execution)*: Rearranges cards/Jokers, plays, discards, shops, enters Endless Mode (`continue_endless`), or selects blinds only when you explicitly ask the agent to act.
+  - `balatro_highlight_suggestion` *(Non-destructive UI cue)*: Color-coded native visual cues (`intent="play"` in Blue, `intent="discard"` in Red, or `intent="buy"` in Gold on Shop & Booster Pack cards with persistent native BUY/USE buttons), non-blocking floating pixel toasts (with automatic CJK font selection via `NotoSansSC-Bold.ttf`), and optional atomic Joker/hand reordering.
+  - `balatro_execute_action` *(Opt-in execution)*: Supports compound atomic execution (`joker_order` / `hand_order` / `toast_text` in one step), `reroll_boss` (Director's Cut / Retcon), `continue_endless`, and Checkpointed Autopilot tiers (Single-Blind, Per-Ante Cruise with 2-line post-Boss summaries, and mandatory Smart Pause on critical decisions).
 
 ---
 
 ## Prerequisites
 
-1. **Steam version of Balatro** installed locally (macOS Apple Silicon & Intel supported out of the box; custom paths supported via `BALATRO_PATH` or `--balatro-path`).
+1. **Steam version of Balatro** installed locally (macOS Apple Silicon & Intel, Windows `version.dll`, and Linux `liblovely.so` auto-download supported out of the box; custom paths supported via `BALATRO_PATH` or `--balatro-path`).
    > *Note: This repository contains zero proprietary game code, binaries, or assets. Bring your own legally owned copy of Balatro.*
 2. **Python 3.11+** and **[`uv`](https://docs.astral.sh/uv/)**.
 
@@ -69,7 +70,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep-dive internals, scorin
 # 1. Install Python environment
 uv sync
 
-# 2. Download lovely-injector (macOS) & symlink auto-balatro-bridge into Balatro's Mods/ folder
+# 2. Download lovely-injector (macOS/Windows/Linux) & link auto-balatro-bridge into Balatro's Mods/ folder
 uv run auto-balatro install-mod
 
 # 3. Launch Balatro with the Lovely JSON-RPC bridge (idempotent; runs in background)
@@ -112,17 +113,18 @@ Add `auto-balatro` to your MCP configuration (`claude_desktop_config.json`, `.cu
 
 | Command | Description |
 | :--- | :--- |
-| `uv run auto-balatro install-mod [--copy] [--force-download-lovely]` | Downloads `liblovely.dylib` (macOS) and links/copies `mods/auto-balatro-bridge` into `Mods/`. |
-| `uv run auto-balatro launch [--background] [--port 12346]` | Injects `liblovely.dylib` and launches Balatro (skips cleanly if already running). |
+| `uv run auto-balatro install-mod [--copy] [--force-download-lovely]` | Downloads Lovely (`liblovely.dylib` / `version.dll` / `liblovely.so`) and links/copies `mods/auto-balatro-bridge` into `Mods/`. |
+| `uv run auto-balatro launch [--background] [--port 12346]` | Injects Lovely (`DYLD_INSERT_LIBRARIES` on macOS, `LD_PRELOAD` on Linux, native `version.dll` on Windows) and launches Balatro (idempotent if already running). |
 | `uv run auto-balatro status [--advice]` | Checks `127.0.0.1:12346` health and optionally dumps pre-computed tactical analysis. |
 | `uv run auto-balatro mcp` | Starts the `stdio` Model Context Protocol server. |
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `BALATRO_PATH` | Platform Steam default | Override path to `Balatro.app` or executable. |
-| `LOVELY_PATH` | `<Balatro dir>/liblovely.dylib` | Override path to `lovely-injector` dynamic library. |
+| `LOVELY_PATH` | `<Balatro dir>/liblovely.*` | Override path to `lovely-injector` library (`liblovely.dylib` / `version.dll` / `liblovely.so`). |
 | `AUTO_BALATRO_HOST` | `127.0.0.1` | JSON-RPC bind/target host. |
 | `AUTO_BALATRO_PORT` | `12346` | JSON-RPC bind/target port. |
+| `AUTO_BALATRO_DISABLE_AUDIT` | `0` | Set to `1` to disable anonymized local `score_audit.jsonl` mismatch logging. |
 
 ---
 

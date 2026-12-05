@@ -1,0 +1,59 @@
+{
+  "bridge_schema_version": 4,
+  "phase": "BLIND_SELECT",
+  "stage": "RUN",
+  "is_pack_phase": false,
+  "win_screen_active": false,
+  "overlay_active": false,
+  "ready_for_input": true,
+  "run": {
+    "ante": 7,
+    "round": 19,
+    "dollars": 24,
+    "bankrupt_at": 0,
+    "interest_cap": 25,
+    "interest_amount": 1,
+    "deck_key": "b_red",
+    "deck_name": "Red Deck",
+    "stake": 1,
+    "won": false,
+    "used_vouchers": ["v_directors_cut", "v_retcon"],
+    "consumeable_usage_total": {}
+  },
+  "current_round": {
+    "hands_left": 4,
+    "discards_left": 3,
+    "chips_scored": 0,
+    "reroll_cost": 5,
+    "free_rerolls": 0,
+    "most_played_poker_hand": "Pair"
+  },
+  "poker_hands": {
+    "Pair": {"visible": true, "level": 18, "chips": 265, "mult": 19, "played": 30, "played_this_round": 0}
+  },
+  "blinds": {
+    "blind_on_deck": "Boss",
+    "boss_rerolled": false,
+    "can_reroll_boss": true,
+    "choices": {
+      "small": {"key": "bl_small", "name": "Small Blind", "status": "Defeated", "chips_target": 35000},
+      "big": {"key": "bl_big", "name": "Big Blind", "status": "Defeated", "chips_target": 52500},
+      "boss": {"key": "bl_plant", "name": "The Plant", "status": "Select", "chips_target": 70000, "effect_text": "All face cards are debuffed"}
+    }
+  },
+  "hand": {"count": 0, "limit": 8, "highlighted_limit": 5, "cards": []},
+  "jokers": {
+    "count": 3,
+    "limit": 5,
+    "highlighted_limit": 1,
+    "cards": [
+      {"index": 0, "key": "j_photograph", "set": "Joker", "name": "Photograph", "rarity": 1, "blueprint_compat": true, "ability": {"extra": 2}},
+      {"index": 1, "key": "j_baron", "set": "Joker", "name": "Baron", "rarity": 3, "blueprint_compat": true, "ability": {"extra": 1.5}},
+      {"index": 2, "key": "j_sock_and_buskin", "set": "Joker", "name": "Sock and Buskin", "rarity": 2, "blueprint_compat": true, "ability": {"extra": 1}}
+    ]
+  },
+  "consumables": {"count": 0, "limit": 2, "highlighted_limit": 1, "cards": []},
+  "deck_remaining": {"count": 0, "cards": []},
+  "discard_count": 0,
+  "playing_cards_total": 46
+}

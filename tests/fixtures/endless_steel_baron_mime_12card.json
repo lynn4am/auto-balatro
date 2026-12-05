@@ -1,0 +1,120 @@
+{
+  "bridge_schema_version": 4,
+  "phase": "SELECTING_HAND",
+  "stage": "RUN",
+  "is_pack_phase": false,
+  "win_screen_active": false,
+  "overlay_active": false,
+  "ready_for_input": true,
+  "run": {
+    "ante": 13,
+    "round": 36,
+    "dollars": 84,
+    "bankrupt_at": 0,
+    "interest_cap": 25,
+    "interest_amount": 1,
+    "deck_key": "b_red",
+    "deck_name": "Red Deck",
+    "stake": 1,
+    "won": true,
+    "hands_played_total": 72,
+    "unused_discards": 12,
+    "skips": 1,
+    "probabilities_normal": 1,
+    "starting_deck_size": 52,
+    "last_tarot_planet_key": "c_mercury",
+    "last_tarot_planet_name": "Mercury",
+    "used_vouchers": ["v_overstock_norm", "v_directors_cut"],
+    "consumeable_usage_total": {"tarot": 18, "planet": 45}
+  },
+  "current_round": {
+    "hands_left": 4,
+    "hands_played": 0,
+    "discards_left": 3,
+    "discards_used": 0,
+    "chips_scored": 0,
+    "reroll_cost": 5,
+    "free_rerolls": 0,
+    "most_played_poker_hand": "Pair"
+  },
+  "poker_hands": {
+    "High Card": {"visible": true, "level": 12, "chips": 115, "mult": 12, "l_chips": 10, "l_mult": 1, "played": 10, "played_this_round": 0},
+    "Pair": {"visible": true, "level": 42, "chips": 625, "mult": 43, "l_chips": 15, "l_mult": 1, "played": 55, "played_this_round": 0},
+    "Flush": {"visible": true, "level": 3, "chips": 65, "mult": 8, "l_chips": 15, "l_mult": 2, "played": 2, "played_this_round": 0}
+  },
+  "blinds": {
+    "active": {
+      "key": "bl_big",
+      "name": "Big Blind",
+      "internal_name": "Big Blind",
+      "chips_target": 150000000,
+      "mult": 1.5,
+      "boss": false,
+      "disabled": false,
+      "triggered": false,
+      "effect_text": ""
+    },
+    "blind_on_deck": "Big",
+    "boss_rerolled": false,
+    "can_reroll_boss": false
+  },
+  "hand": {
+    "count": 12,
+    "limit": 12,
+    "highlighted_limit": 5,
+    "cards": [
+      {"index": 0, "id": 1, "key": "c_base", "set": "Default", "suit": "C", "rank": "9", "rank_id": 9, "nominal": 9},
+      {"index": 1, "id": 2, "key": "m_steel", "set": "Enhanced", "suit": "S", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel", "seal": "Red"},
+      {"index": 2, "id": 3, "key": "m_steel", "set": "Enhanced", "suit": "H", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel"},
+      {"index": 3, "id": 4, "key": "m_steel", "set": "Enhanced", "suit": "D", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel"},
+      {"index": 4, "id": 5, "key": "m_steel", "set": "Enhanced", "suit": "C", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel"},
+      {"index": 5, "id": 6, "key": "m_gold", "set": "Enhanced", "suit": "S", "rank": "5", "rank_id": 5, "nominal": 5, "enhancement": "m_gold", "seal": "Blue"},
+      {"index": 6, "id": 7, "key": "c_base", "set": "Default", "suit": "H", "rank": "3", "rank_id": 3, "nominal": 3},
+      {"index": 7, "id": 8, "key": "c_base", "set": "Default", "suit": "D", "rank": "4", "rank_id": 4, "nominal": 4},
+      {"index": 8, "id": 9, "key": "c_base", "set": "Default", "suit": "C", "rank": "6", "rank_id": 6, "nominal": 6},
+      {"index": 9, "id": 10, "key": "c_base", "set": "Default", "suit": "H", "rank": "7", "rank_id": 7, "nominal": 7},
+      {"index": 10, "id": 11, "key": "c_base", "set": "Default", "suit": "S", "rank": "8", "rank_id": 8, "nominal": 8},
+      {"index": 11, "id": 12, "key": "m_glass", "set": "Enhanced", "suit": "D", "rank": "9", "rank_id": 9, "nominal": 9, "enhancement": "m_glass", "edition": "polychrome", "seal": "Red"}
+    ]
+  },
+  "jokers": {
+    "count": 6,
+    "limit": 6,
+    "highlighted_limit": 1,
+    "cards": [
+      {"index": 0, "id": 201, "key": "j_blueprint", "set": "Joker", "name": "Blueprint", "rarity": 3, "blueprint_compat": true, "ability": {}},
+      {"index": 1, "id": 202, "key": "j_baron", "set": "Joker", "name": "Baron", "rarity": 3, "blueprint_compat": true, "ability": {"extra": 1.5}},
+      {"index": 2, "id": 203, "key": "j_mime", "set": "Joker", "name": "Mime", "rarity": 2, "blueprint_compat": true, "ability": {}},
+      {"index": 3, "id": 204, "key": "j_hanging_chad", "set": "Joker", "name": "Hanging Chad", "rarity": 1, "blueprint_compat": true, "ability": {"extra": 2}},
+      {"index": 4, "id": 205, "key": "j_steel_joker", "set": "Joker", "name": "Steel Joker", "rarity": 2, "blueprint_compat": true, "ability": {"extra": 0.2, "steel_tally": 14}},
+      {"index": 5, "id": 206, "key": "j_drivers_license", "set": "Joker", "name": "Driver's License", "rarity": 3, "blueprint_compat": true, "ability": {"extra": 3}}
+    ]
+  },
+  "consumables": {"count": 1, "limit": 2, "highlighted_limit": 1, "cards": [
+    {"index": 0, "id": 301, "key": "c_fool", "set": "Tarot", "name": "The Fool", "ability": {}}
+  ]},
+  "deck_remaining": {
+    "count": 6,
+    "cards": [
+      {"index": 0, "id": 401, "key": "m_steel", "set": "Enhanced", "suit": "S", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel"},
+      {"index": 1, "id": 402, "key": "m_steel", "set": "Enhanced", "suit": "H", "rank": "K", "rank_id": 13, "nominal": 10, "enhancement": "m_steel"},
+      {"index": 2, "id": 403, "key": "c_base", "set": "Default", "suit": "C", "rank": "9", "rank_id": 9, "nominal": 9},
+      {"index": 3, "id": 404, "key": "c_base", "set": "Default", "suit": "D", "rank": "2", "rank_id": 2, "nominal": 2},
+      {"index": 4, "id": 405, "key": "c_base", "set": "Default", "suit": "H", "rank": "5", "rank_id": 5, "nominal": 5},
+      {"index": 5, "id": 406, "key": "c_base", "set": "Default", "suit": "S", "rank": "Q", "rank_id": 12, "nominal": 10}
+    ]
+  },
+  "discard_count": 0,
+  "playing_cards_total": 44,
+  "full_deck_summary": {
+    "total_cards": 44,
+    "suit_counts": {"H": 10, "D": 11, "C": 11, "S": 12},
+    "rank_counts": {"K": 14, "9": 4, "5": 4},
+    "enhancement_counts": {"m_steel": 14, "m_glass": 2, "m_gold": 4},
+    "seal_counts": {"Red": 4, "Blue": 2},
+    "edition_counts": {"polychrome": 1},
+    "special_cards": [
+      {"rank": "9", "suit": "D", "rank_id": 9, "enhancement": "m_glass", "edition": "polychrome", "seal": "Red"}
+    ]
+  }
+}

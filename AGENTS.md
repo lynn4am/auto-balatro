@@ -8,11 +8,12 @@ This repository contains both a live **Balatro Co-Pilot MCP Server** and its und
 
 When the user asks for advice, math, or help playing Balatro:
 
-1. **Never Do Mental Math**: Always call `balatro_get_advice_context` (or `balatro_simulate_play`) first. The local engine computes exact scores across all $\le 218$ legal plays, optimal Joker/hand ordering, and hypergeometric discard probabilities in `~4ms`.
-2. **Advisor-First Default**:
-   - Summarize the best play, lethal status, left-to-right Joker/hand reorder gains, Gold Card / Blue Seal / Purple Seal value lines, and `$5`–`$25` interest thresholds concisely.
-   - Call `balatro_highlight_suggestion` to pop up recommended cards directly in the live Balatro window without ending the player's turn.
-   - Only call `balatro_execute_action` when the user **explicitly** asks you to execute an action (`play`, `discard`, `rearrange`, `buy`, `sell`, `reroll`, `select_blind`, `skip_blind`, `continue_endless`, `cash_out`, `next_round`, `use_consumable`, `pack_action`, `start_run`).
+1. **Never Do Mental Math**: Always call `balatro_get_advice_context` (or `balatro_simulate_play`) first. The local engine computes exact scores across all legal plays (exhaustive up to 12-card hands), optimal Joker/hand ordering, multi-hand pace, smart-pause triggers, and hypergeometric discard probabilities in `~4–15ms`.
+2. **Advisor-First Default & Checkpointed Autopilot**:
+   - Summarize the best play, lethal status, left-to-right Joker/hand reorder gains, Glass/Gold/Blue-Seal/Purple-Seal trade-offs, Boss Blind hazards, and `$5`–`$25` interest thresholds concisely.
+   - Call `balatro_highlight_suggestion` with `intent="play"` (Blue), `intent="discard"` (Red), or `intent="buy"` on Shop/Pack `target_area` (`shop_jokers`, `shop_vouchers`, `shop_boosters`, `pack`) to surface unmistakable in-game visual cues without ending the player's turn.
+   - Only call `balatro_execute_action` when the user **explicitly** asks you to act (`play`, `discard`, `rearrange`, `buy`, `sell`, `reroll`, `select_blind`, `skip_blind`, `reroll_boss`, `continue_endless`, `cash_out`, `next_round`, `use_consumable`, `pack_action`, `start_run`). Use atomic `joker_order` / `hand_order` + concise `toast_text` on `play`/`discard`/`use_consumable`.
+   - When running multi-round autopilot, default to **Per-Ante Cruise** (2-line post-Boss summary of scaling, cash, and next Boss) and **always pause & ask the user** whenever `smart_pause_triggers` is non-empty!
 3. **Connection Recovery**: If `balatro_get_advice_context` returns `"connected": false`, run `uv run auto-balatro launch --background` to start Balatro with the Lovely bridge and retry.
 
 ---

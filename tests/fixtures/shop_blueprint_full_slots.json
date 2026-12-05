@@ -1,0 +1,90 @@
+{
+  "bridge_schema_version": 4,
+  "phase": "SHOP",
+  "stage": "RUN",
+  "is_pack_phase": false,
+  "win_screen_active": false,
+  "overlay_active": false,
+  "ready_for_input": true,
+  "run": {
+    "ante": 6,
+    "round": 16,
+    "dollars": 38,
+    "bankrupt_at": 0,
+    "interest_cap": 25,
+    "interest_amount": 1,
+    "deck_key": "b_red",
+    "deck_name": "Red Deck",
+    "stake": 1,
+    "won": false,
+    "last_tarot_planet_key": "c_hermit",
+    "last_tarot_planet_name": "The Hermit",
+    "used_vouchers": ["v_overstock_norm"],
+    "consumeable_usage_total": {"tarot": 11, "planet": 14}
+  },
+  "current_round": {
+    "hands_left": 4,
+    "discards_left": 3,
+    "chips_scored": 0,
+    "reroll_cost": 5,
+    "free_rerolls": 0,
+    "most_played_poker_hand": "Pair"
+  },
+  "poker_hands": {
+    "Pair": {"visible": true, "level": 14, "chips": 205, "mult": 15, "played": 28, "played_this_round": 0},
+    "High Card": {"visible": true, "level": 4, "chips": 35, "mult": 4, "played": 6, "played_this_round": 0}
+  },
+  "blinds": {"blind_on_deck": "Small", "boss_rerolled": false, "can_reroll_boss": false},
+  "hand": {"count": 0, "limit": 8, "highlighted_limit": 5, "cards": []},
+  "jokers": {
+    "count": 5,
+    "limit": 5,
+    "highlighted_limit": 1,
+    "cards": [
+      {"index": 0, "key": "j_photograph", "set": "Joker", "name": "Photograph", "rarity": 1, "blueprint_compat": true, "sell_cost": 2, "ability": {"extra": 2}},
+      {"index": 1, "key": "j_hanging_chad", "set": "Joker", "name": "Hanging Chad", "rarity": 1, "blueprint_compat": true, "sell_cost": 2, "ability": {"extra": 2}},
+      {"index": 2, "key": "j_steel_joker", "set": "Joker", "name": "Steel Joker", "rarity": 2, "blueprint_compat": true, "sell_cost": 3, "ability": {"extra": 0.2, "steel_tally": 6}},
+      {"index": 3, "key": "j_joker", "set": "Joker", "name": "Joker", "rarity": 1, "blueprint_compat": true, "sell_cost": 1, "ability": {"mult": 4}},
+      {"index": 4, "key": "j_egg", "set": "Joker", "name": "Egg", "rarity": 1, "blueprint_compat": false, "sell_cost": 18, "ability": {"extra": 3}}
+    ]
+  },
+  "consumables": {"count": 0, "limit": 2, "highlighted_limit": 1, "cards": []},
+  "deck_remaining": {"count": 0, "cards": []},
+  "discard_count": 0,
+  "playing_cards_total": 48,
+  "full_deck_summary": {
+    "total_cards": 48,
+    "suit_counts": {"H": 12, "D": 12, "C": 12, "S": 12},
+    "rank_counts": {"K": 7, "Q": 5, "A": 4},
+    "enhancement_counts": {"m_steel": 6, "m_glass": 1},
+    "seal_counts": {"Blue": 2},
+    "edition_counts": {},
+    "special_cards": [
+      {"rank": "K", "suit": "D", "rank_id": 13, "enhancement": "m_glass", "seal": "Red"}
+    ]
+  },
+  "shop": {
+    "jokers": {
+      "count": 2,
+      "limit": 2,
+      "cards": [
+        {"index": 0, "key": "j_blueprint", "set": "Joker", "name": "Blueprint", "rarity": 3, "cost": 10, "blueprint_compat": true, "ability": {}},
+        {"index": 1, "key": "c_fool", "set": "Tarot", "name": "The Fool", "cost": 3, "ability": {}}
+      ]
+    },
+    "vouchers": {
+      "count": 1,
+      "limit": 1,
+      "cards": [
+        {"index": 0, "key": "v_hieroglyph", "set": "Voucher", "name": "Hieroglyph", "cost": 10, "ability": {}}
+      ]
+    },
+    "boosters": {
+      "count": 1,
+      "limit": 2,
+      "cards": [
+        {"index": 0, "key": "p_spectral_normal_1", "set": "Booster", "name": "Spectral Pack", "cost": 4, "ability": {}}
+      ]
+    }
+  }
+}

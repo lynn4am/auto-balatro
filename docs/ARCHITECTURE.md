@@ -25,25 +25,26 @@ Playing Balatro through a screen-capture Computer-Use Agent (CUA) suffers from t
 | File | Responsibility |
 | :--- | :--- |
 | `lovely.toml` | Registers `auto_balatro.*` modules into `package.preload` and patches `main.lua` right after `G:update(dt)` inside a `pcall` guard so bridge errors can never crash a live run. |
-| `src/init.lua` | Lazily initializes the TCP listener on the first frame while leaving all player audio, shader, VSync, and speed settings untouched. |
-| `src/server.lua` | Non-blocking (`settimeout(0)`) HTTP/1.1 JSON-RPC 2.0 server with chunked `send_all` delivery and a `pending_job` frame-polling state machine for asynchronous animation settlement. |
-| `src/state.lua` | Extracts run metadata, blinds, poker hand levels, hand, Jokers, consumables, shop, booster packs, and live Joker UI text (cleaning up temporary `DynaText` nodes to prevent memory leaks). Implements the **public-information firewall**. |
-| `src/actions.lua` | Implements `health`, `get_state`, `start_run`, `highlight` (non-destructive card popup respecting `forced_selection`), `rearrange` (synchronizing monotonic `card.T.x`), `play`, `discard`, `select_blind`, `skip_blind`, `cash_out`, `next_round`, `reroll`, `buy`, `sell`, `use_consumable`, and `pack_action`. |
+| `src/init.lua` | Lazily initializes the TCP listener on the first frame, installs a macOS virtual-display `MONITOR_DIMS` guard before `G:start_up()`, and leaves all player audio, shader, VSync, and speed settings untouched. |
+| `src/server.lua` | Non-blocking (`settimeout(0)`) HTTP/1.1 JSON-RPC 2.0 server with chunked `send_all` delivery, client-disconnect socket probing on `pending_job`, and a frame-polling state machine for asynchronous animation settlement. |
+| `src/state.lua` | Bridge schema `v4` state extractor: run metadata, blinds (including `can_reroll_boss`), poker hand levels, `most_played_poker_hand`, hand, Jokers (with `blueprint_compat`), consumables, shop, booster packs, `full_deck_summary`, and live Joker UI text (cleaning up temporary `DynaText` nodes). Implements the **public-information firewall** and `is_base_queue_idle()`. |
+| `src/actions.lua` | Implements `health`, `get_state`, `start_run`, `highlight` (color-coded `play`/`discard`/`buy` cues across Hand, Shop, and Booster Packs + non-blocking CJK-safe pixel toasts), `rearrange` (monotonic `card.T.x`), compound atomic `play`/`discard`/`use_consumable`, `select_blind`, `skip_blind`, `reroll_boss`, `continue_endless`, `cash_out`, `next_round`, `reroll`, `buy` (with `can_use_consumeable` pre-check), `sell`, and `pack_action`. |
 | `src/json.lua` | Self-contained pure-Lua JSON encoder/decoder with `Inf`/`NaN` safety (`1e308`) for high-ante endless runs. |
 
 ### B. Host Python Engine & MCP Server (`src/auto_balatro/`)
 
 | File | Responsibility |
 | :--- | :--- |
-| `config.py` | Cross-platform discovery of `Balatro.app`, `liblovely.dylib`, and `Mods/` directory, supporting both git checkouts and packaged wheels. |
+| `config.py` | Cross-platform discovery of Balatro paths, Lovely binaries (`liblovely.dylib` / `version.dll` / `liblovely.so`), and `Mods/` directory across macOS, Windows, and Linux. |
 | `rpc_client.py` | Persistent async/sync JSON-RPC 2.0 client; sets `trust_env=False` on loopback addresses (`127.0.0.1`) so system SOCKS/HTTP proxies never intercept local game traffic. |
-| `models.py` | Pydantic domain models (`GameStateModel`, `CardModel`, etc.) with helpers for Stone cards, Wild cards, Smeared suits, and Pareidolia face checks. |
+| `models.py` | Pydantic domain models (`GameStateModel`, `CardModel`, `FullDeckSummaryModel`, etc.) with helpers for Stone cards, Wild cards, Smeared suits, Pareidolia face checks, and `blueprint_compat`. |
+| `audit.py` | Automated predicted-vs-actual score audit for `play` actions: flags `>1%` non-RNG divergences as `score_audit_mismatch` and appends anonymized diagnostics to `~/.local/share/auto-balatro/score_audit.jsonl`. |
 | `engine/hand_eval.py` | Exact 12-hand evaluator (`Flush Five` down to `High Card`) supporting `Four Fingers` (independent 4-card flush + 5-card straight Straight Flushes), `Shortcut` gap straights, `Splash`, and Stone card co-scoring. |
-| `engine/scorer.py` | 5-phase Balatro `1.0.1o` deterministic scorer + Blueprint/Brainstorm chain resolver + `suggest_optimal_joker_order` and `suggest_optimal_hand_order` optimizers. |
-| `engine/probabilities.py` | Exact hypergeometric (`math.comb`) discard draw probabilities for Flush, Straight, and Trips/Full House/Quads outs from the unordered remaining deck, plus `$5`–`$25` interest budget analysis. |
-| `engine/advisor.py` | Combines player-highlighted hand evaluation, deduplicated Top-K subset ranking, Gold Card / Blue Seal lethal value preservation, Purple Seal discard alerts, and reorder opportunities into a compact JSON briefing. |
-| `mcp_server.py` | `stdio` MCP server exposing 4 capability-tiered tools (`balatro_get_advice_context`, `balatro_simulate_play`, `balatro_highlight_suggestion`, `balatro_execute_action`). |
-| `cli.py` | CLI entrypoints (`install-mod`, idempotent `launch`, `status`, `mcp`). |
+| `engine/scorer.py` | 5-phase Balatro `1.0.1o` deterministic scorer (`context.before` scaling/reset modeling, `blueprint_compat`-aware Blueprint/Brainstorm chains, exact Blackboard semantics, Boss Blind hazard warnings) + `suggest_optimal_joker_order` and exact scoring-card `k!` `suggest_optimal_hand_order` optimizers. |
+| `engine/probabilities.py` | Exact hypergeometric (`math.comb`) discard draw probabilities for Flush, Straight, Trips/Quads, high-ante value-card fishing, and core singleton pair-ups, plus Joker discard alerts and `$5`–`$25` interest budgets. |
+| `engine/advisor.py` | Combines player-highlighted hand evaluation, 12-card exhaustive + mega-hand candidate ranking, Glass/Gold/Blue-Seal value preservation, `multi_hand_pace`, and deterministic `smart_pause_triggers` into a compact JSON briefing. |
+| `mcp_server.py` | `stdio` MCP server exposing 4 capability-tiered tools (`balatro_get_advice_context`, `balatro_simulate_play`, `balatro_highlight_suggestion`, `balatro_execute_action`), schema/mtime staleness checks, and live score auditing. |
+| `cli.py` | Cross-platform CLI entrypoints (`install-mod`, idempotent `launch`, `status`, `mcp`). |
 
 ---
 

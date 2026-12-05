@@ -283,14 +283,34 @@ async def test_mcp_highlight_and_simulate_call_order(monkeypatch):
 
     hl = await mcp_mod.balatro_highlight_suggestion(
         cards=[0, 1],
+        intent="play",
         apply_optimal_joker_order=[0],
         apply_optimal_hand_order=[1, 0, 2],
+        toast_text="Play Pair!",
     )
     assert hl["ok"] is True
-    # Verify order: rearrange(jokers) -> highlight(cards) -> rearrange(hand)!
-    assert [c[0] for c in calls] == ["rearrange", "highlight", "rearrange"]
-    assert calls[0][1]["target"] == "jokers"
-    assert calls[2][1]["target"] == "hand"
+    assert hl["intent"] == "play"
+    assert hl["target_area"] == "hand"
+    # Atomic single RPC call carrying joker_order + hand_order + intent + toast_text!
+    assert [c[0] for c in calls] == ["highlight"]
+    assert calls[0][1]["joker_order"] == [0]
+    assert calls[0][1]["hand_order"] == [1, 0, 2]
+    assert calls[0][1]["intent"] == "play"
+    assert calls[0][1]["toast_text"] == "Play Pair!"
+
+    # Also verify discard intent + Shop target_area highlighting
+    hl_disc = await mcp_mod.balatro_highlight_suggestion(cards=[2], intent="discard")
+    assert hl_disc["ok"] is True
+    assert calls[1][1]["intent"] == "discard"
+    assert calls[1][1]["target_area"] == "hand"
+
+    hl_shop = await mcp_mod.balatro_highlight_suggestion(
+        cards=[0], intent="buy", target_area="shop_jokers", toast_text="Buy The Duo!"
+    )
+    assert hl_shop["ok"] is True
+    assert hl_shop["target_area"] == "shop_jokers"
+    assert calls[2][1]["target_area"] == "shop_jokers"
+    assert calls[2][1]["intent"] == "buy"
 
 
 def test_steel_joker_stone_joker_and_order_optimization():
@@ -636,3 +656,279 @@ def test_glass_preservation_lethal_and_full_consumable_slot_warnings():
     assert ctx["value_maximizing_lethal_play"]["blue_seal_planet_if_lethal"] == 0
     notes_joined = " ".join(ctx.get("tactical_notes", []))
     assert "FULL (2/2)" in notes_joined and "Blue Seal" in notes_joined and "Purple Seal" in notes_joined
+
+
+def test_blueprint_incompat_and_blackboard_edge_cases():
+    # Blueprint copying an incompatible Joker (`j_oops` or custom `blueprint_compat=False`) yields NO copy!
+    jokers_incompat = [
+        make_joker(0, "j_blueprint", "Blueprint", rarity=3),
+        CardModel(index=1, key="j_joker", set="Joker", name="Custom Passive", blueprint_compat=False, ability={"mult": 10}),
+        make_joker(2, "j_four_fingers", "Four Fingers", rarity=2),
+    ]
+    played = [
+        make_card(0, "A", "H"),
+        make_card(1, "K", "H"),
+        make_card(2, "9", "H"),
+        make_card(3, "5", "H"),
+        make_card(4, "2", "S"),
+    ]
+    state_bp = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(count=3, limit=5, cards=jokers_incompat),
+        hand=CardAreaModel(count=5, limit=8, cards=played),
+    )
+    res_bp = score_play(state_bp, played, [])
+    # Four Fingers still active -> 4-card Flush (35 + 11+10+9+5 = 70 chips); Mult = 4 + 10 (own slot only, NOT copied!) = 14 => 980
+    assert res_bp.hand_type == "Flush"
+    assert res_bp.total_score == 980
+
+    # Blackboard: empty held hand triggers ×3; held Stone card breaks it; black held hand triggers ×3!
+    bb = [make_joker(0, "j_blackboard", "Blackboard", rarity=2, ability={"extra": 3})]
+    st_bb = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(count=1, limit=5, cards=bb),
+    )
+    pair_play = [make_card(0, "A", "H"), make_card(1, "A", "D")]
+    # Pair base: (10+11+11)=32 chips, 2 mult -> with Blackboard x3 = 6 mult => 192; without = 64
+    assert score_play(st_bb, pair_play, []).total_score == 192
+    assert score_play(st_bb, pair_play, [make_card(2, "5", "S"), make_card(3, "9", "C")]).total_score == 192
+    assert score_play(st_bb, pair_play, [make_card(2, "5", "S", enhancement="m_stone")]).total_score == 64
+
+
+def test_phase1_phase2_joker_order_optimization():
+    # [Photograph (×2), Smiley Face (+5)] -> reordering to [Smiley Face, Photograph] gives (2 + 5) * 2 = 14 vs (2 * 2) + 5 = 9!
+    jokers_face = [
+        make_joker(0, "j_photograph", "Photograph", ability={"extra": 2}),
+        make_joker(1, "j_smiley", "Smiley Face", ability={"extra": 5}),
+    ]
+    played_k = [make_card(0, "K", "S"), make_card(1, "K", "H")]
+    st_face = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(count=2, limit=5, cards=jokers_face),
+        hand=CardAreaModel(count=2, limit=8, cards=played_k),
+    )
+    cur_f = score_play(st_face, played_k, [])
+    opt_f = suggest_optimal_joker_order(st_face, played_k, [])
+    assert opt_f is not None
+    assert opt_f[0] == [1, 0]
+    assert opt_f[1].total_score > cur_f.total_score
+
+    # [Baron (×1.5), Shoot the Moon (+13)] with held Queen + King -> order matters when same card or held sequence
+    # Even stronger: [Baron, Blueprint] -> [Blueprint, Baron] doubles Baron!
+    jokers_baron = [
+        make_joker(0, "j_baron", "Baron", rarity=3, ability={"extra": 1.5}),
+        make_joker(1, "j_blueprint", "Blueprint", rarity=3),
+    ]
+    st_baron = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(count=2, limit=5, cards=jokers_baron),
+    )
+    played_hc = [make_card(0, "2", "C")]
+    held_kings = [make_card(1, "K", "S"), make_card(2, "K", "H")]
+    cur_b = score_play(st_baron, played_hc, held_kings)
+    opt_b = suggest_optimal_joker_order(st_baron, played_hc, held_kings)
+    assert opt_b is not None
+    assert opt_b[0] == [1, 0]
+    assert opt_b[1].total_score > cur_b.total_score
+
+
+def test_context_before_scaling_resets_and_boss_warnings():
+    # 1. Blueprint + Green Joker (+5 -> +6 in context.before -> BOTH copy +6 => +12 mult!)
+    st_green = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(
+            count=2,
+            limit=5,
+            cards=[
+                make_joker(0, "j_blueprint", "Blueprint", rarity=3),
+                make_joker(1, "j_green_joker", "Green Joker", ability={"mult": 5, "extra": {"hand_add": 1, "discard_sub": 1}}),
+            ],
+        ),
+    )
+    res_g = score_play(st_green, [make_card(0, "A", "S")], [])
+    # High Card: (5+11)=16 chips; mult = 1 + 6 + 6 = 13 => 208
+    assert res_g.total_score == 208
+
+    # 2. Ride the Bus resets on scoring face card & warns
+    st_bus = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(
+            count=1,
+            limit=5,
+            cards=[make_joker(0, "j_ride_the_bus", "Ride the Bus", ability={"mult": 18, "extra": 1})],
+        ),
+    )
+    res_bus_safe = score_play(st_bus, [make_card(0, "9", "S")], [])
+    res_bus_reset = score_play(st_bus, [make_card(0, "K", "S")], [])
+    assert res_bus_safe.mult == 20.0  # 1 + (18 + 1)
+    assert res_bus_reset.mult == 1.0  # reset to 0!
+    assert any("Ride the Bus resets" in w for w in res_bus_reset.warnings)
+
+    # 3. Obelisk resets on tied most-played hand (matching Balatro 1.0.1o increment-before-check) & scales otherwise
+    st_ob = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        poker_hands={
+            "Pair": PokerHandStats(level=1, chips=10, mult=2, played=5),
+            "High Card": PokerHandStats(level=1, chips=5, mult=1, played=5),
+            "Flush": PokerHandStats(level=1, chips=35, mult=4, played=2),
+        },
+        jokers=CardAreaModel(
+            count=1,
+            limit=5,
+            cards=[make_joker(0, "j_obelisk", "Obelisk", rarity=3, ability={"x_mult": 3.0, "extra": 0.2})],
+        ),
+    )
+    # Playing Pair takes Pair from 5 -> 6 (> High Card 5) -> RESETS Obelisk to 1.0!
+    res_ob_reset = score_play(st_ob, [make_card(0, "7", "S"), make_card(1, "7", "H")], [])
+    assert res_ob_reset.mult == 2.0
+    assert any("Obelisk resets" in w for w in res_ob_reset.warnings)
+    # Playing Flush takes Flush from 2 -> 3 (<= 5) -> scales 3.0 -> 3.2!
+    flush_5 = [make_card(i, r, "H") for i, r in enumerate(["A", "K", "9", "5", "2"])]
+    res_ob_grow = score_play(st_ob, flush_5, [])
+    assert res_ob_grow.mult == pytest.approx(4.0 * 3.2)
+
+    # 4. Vampire strips Glass enhancement BEFORE Phase 1 and gains +0.1 XMult
+    st_vamp = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(
+            count=1,
+            limit=5,
+            cards=[make_joker(0, "j_vampire", "Vampire", rarity=2, ability={"x_mult": 2.0, "extra": 0.1})],
+        ),
+    )
+    res_vamp = score_play(st_vamp, [make_card(0, "A", "S", enhancement="m_glass")], [])
+    # Glass stripped (no x2!), Vampire becomes x2.1 => chips=16, mult=2.1 => floor(33.6)=33
+    assert res_vamp.glass_cards_played == 0
+    assert res_vamp.total_score == 33
+    assert any("Vampire strips" in w for w in res_vamp.warnings)
+
+    # 5. Wee Joker scales +8 per triggered 2 (Red Seal 2 triggers twice -> +16 chips!)
+    st_wee = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        jokers=CardAreaModel(
+            count=1,
+            limit=5,
+            cards=[make_joker(0, "j_wee", "Wee Joker", rarity=3, ability={"extra": {"chips": 40, "chip_mod": 8}})],
+        ),
+    )
+    res_wee = score_play(st_wee, [make_card(0, "2", "S", seal="Red")], [])
+    # High Card (5) + 2 + 2 (Red Seal) + (40 + 16) Wee = 65 chips * 1 mult = 65
+    assert res_wee.total_score == 65
+
+    # 6. The Ox + The Hook warnings
+    st_ox = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        run=RunInfoModel(dollars=34),
+        current_round=CurrentRoundModel(most_played_poker_hand="Pair"),
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_ox", name="The Ox", boss=True)),
+    )
+    res_ox = score_play(st_ox, [make_card(0, "8", "S"), make_card(1, "8", "H")], [])
+    assert any("The Ox sets money to $0" in w for w in res_ox.warnings)
+
+    st_hook = GameStateModel(
+        phase="SELECTING_HAND",
+        stage="RUN",
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_hook", name="The Hook", boss=True)),
+    )
+    res_hook = score_play(st_hook, [make_card(0, "A", "S")], [make_card(1, "K", "H", enhancement="m_steel")])
+    assert any("The Hook" in w for w in res_hook.warnings)
+    assert any("The Hook" in n for n in res_hook.rng_notes)
+
+
+@pytest.mark.asyncio
+async def test_multi_hand_pace_smart_pauses_compound_play_and_score_audit(monkeypatch, tmp_path):
+    from auto_balatro import audit as audit_mod
+
+    monkeypatch.setattr(audit_mod, "DEFAULT_AUDIT_LOG_PATH", tmp_path / "audit.jsonl")
+
+    # 1. Pre-play state (Selecting Hand): Pair of Aces scores 32 * 2 = 64 deterministically
+    pre_state = GameStateModel(
+        bridge_schema_version=4,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        run=RunInfoModel(ante=2, round=4, dollars=20),
+        current_round=CurrentRoundModel(hands_left=2, discards_left=1, chips_scored=0),
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_small", name="Small Blind", chips_target=1000)),
+        hand=CardAreaModel(
+            count=3,
+            limit=8,
+            highlighted_limit=5,
+            cards=[make_card(0, "A", "S"), make_card(1, "A", "H"), make_card(2, "5", "C")],
+        ),
+    )
+    ctx_pre = build_advice_context(pre_state)
+    assert ctx_pre["multi_hand_pace"]["avg_chips_needed_per_hand"] == 500
+    assert ctx_pre["multi_hand_pace"]["status"] == "behind_pace"
+
+    # 2. Simulate a real discrepancy after `play` settles: actual game scored 192 instead of predicted 64!
+    after_mismatch = pre_state.model_copy(
+        update={
+            "current_round": CurrentRoundModel(hands_left=1, discards_left=1, chips_scored=192),
+        }
+    )
+    rpc_log: list[tuple[str, dict[str, Any]]] = []
+    states_seq = [pre_state, after_mismatch]
+
+    class FakeAuditClient(BalatroBridgeClient):
+        async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            rpc_log.append((method, params or {}))
+            return {}
+
+        async def get_state(self, include_hidden: bool = False) -> GameStateModel:
+            return states_seq.pop(0) if states_seq else after_mismatch
+
+    monkeypatch.setattr(mcp_mod, "_client", FakeAuditClient(AutoBalatroConfig()))
+
+    res = await mcp_mod.balatro_execute_action(
+        action="play",
+        cards=[1, 0],
+        joker_order=[],
+        hand_order=[1, 0, 2],
+        toast_text="Play Pair!",
+    )
+    assert res["ok"] is True
+    assert rpc_log[0][0] == "play"
+    assert rpc_log[0][1]["hand_order"] == [1, 0, 2]
+    assert rpc_log[0][1]["toast_text"] == "Play Pair!"
+    assert "score_audit_mismatch" in res
+    assert res["score_audit_mismatch"]["predicted_score"] == 64
+    assert res["score_audit_mismatch"]["actual_score"] == 192
+    # Survival danger triggered on last hand (hands_left=1, best=64 < remaining=808)!
+    assert any("Survival danger" in p for p in res.get("smart_pause_triggers", []))
+    # Audit JSONL written anonymously
+    audit_file = tmp_path / "audit.jsonl"
+    assert audit_file.exists()
+    assert '"actual_score": 192' in audit_file.read_text(encoding="utf-8")
+
+    # 3. Verify `reroll_boss` dispatch cleanly
+    res_rb = await mcp_mod.balatro_execute_action(action="reroll_boss", toast_text="Reroll The Plant!")
+    assert res_rb["ok"] is True
+    assert rpc_log[-1] == ("reroll_boss", {"toast_text": "Reroll The Plant!"})
+
+
+def test_cross_platform_lovely_config_and_asset_specs():
+    from auto_balatro.cli import _resolve_lovely_asset_spec
+    from auto_balatro.config import default_lovely_path, default_mods_dir
+    from pathlib import Path
+
+    assert _resolve_lovely_asset_spec("Darwin", "arm64") == ("aarch64-apple-darwin", ".tar.gz", "liblovely.dylib")
+    assert _resolve_lovely_asset_spec("Darwin", "x86_64") == ("x86_64-apple-darwin", ".tar.gz", "liblovely.dylib")
+    assert _resolve_lovely_asset_spec("Windows", "AMD64") == ("x86_64-pc-windows-msvc", ".zip", "version.dll")
+    assert _resolve_lovely_asset_spec("Linux", "x86_64") == ("x86_64-unknown-linux-gnu", ".tar.gz", "liblovely.so")
+
+    assert default_lovely_path(Path("/Games/Balatro/Balatro.exe"), "Windows").name == "version.dll"
+    assert default_lovely_path(Path("/Games/Balatro/Balatro.app"), "Darwin").name == "liblovely.dylib"
+    assert default_lovely_path(Path("/opt/balatro/Balatro"), "Linux").name == "liblovely.so"
+    assert "Mods" in str(default_mods_dir("Windows"))
+    assert "Mods" in str(default_mods_dir("Linux"))
