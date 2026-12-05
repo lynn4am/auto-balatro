@@ -66,6 +66,7 @@ class CardModel(BaseModel):
     edition: str | None = None
     seal: str | None = None
     rarity: int | None = None
+    blueprint_compat: bool = True
     hidden: bool = False
     debuff: bool = False
     highlighted: bool = False
@@ -219,6 +220,7 @@ class CurrentRoundModel(BaseModel):
     reroll_cost: int = 5
     free_rerolls: int = 0
     only_hand: str | bool | None = None
+    most_played_poker_hand: str | None = None
     ancient_suit: str | None = None
     castle_suit: str | None = None
     idol_card: dict[str, Any] | None = None
@@ -241,6 +243,8 @@ class BlindsContainerModel(BaseModel):
     active: ActiveBlindModel | None = None
     choices: dict[str, dict[str, Any]] = Field(default_factory=dict)
     blind_on_deck: str | None = None
+    boss_rerolled: bool = False
+    can_reroll_boss: bool = False
 
 
 class SpecialDeckCardModel(BaseModel):

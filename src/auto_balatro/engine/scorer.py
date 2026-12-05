@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from auto_balatro.engine.hand_eval import DEFAULT_BASE_HANDS, evaluate_poker_hand
+from auto_balatro.engine.hand_eval import DEFAULT_BASE_HANDS, EvaluatedHand, evaluate_poker_hand
 from auto_balatro.models import CardModel, GameStateModel
 
 
@@ -25,6 +25,42 @@ PLANET_KEY_TO_HAND: dict[str, str] = {
     "c_ceres": "Flush House",
     "c_eris": "Flush Five",
 }
+
+# All 29 vanilla Jokers with `blueprint_compat = false` in Balatro 1.0.1o `game.lua`.
+# Used as a fallback when fixtures omit `blueprint_compat`, while live bridge v4+ exports it directly.
+VANILLA_BLUEPRINT_INCOMPATIBLE: frozenset[str] = frozenset(
+    {
+        "j_four_fingers",
+        "j_credit_card",
+        "j_chaos",
+        "j_delayed_grat",
+        "j_pareidolia",
+        "j_egg",
+        "j_splash",
+        "j_sixth_sense",
+        "j_shortcut",
+        "j_cloud_9",
+        "j_rocket",
+        "j_midas_mask",
+        "j_gift",
+        "j_turtle_bean",
+        "j_to_the_moon",
+        "j_juggler",
+        "j_drunkard",
+        "j_golden",
+        "j_trading",
+        "j_mr_bones",
+        "j_troubadour",
+        "j_smeared",
+        "j_ring_master",
+        "j_merry_andy",
+        "j_oops",
+        "j_invisible",
+        "j_satellite",
+        "j_astronomer",
+        "j_chicot",
+    }
+)
 
 ORDER_SENSITIVE_JOKERS: frozenset[str] = frozenset(
     {
@@ -49,6 +85,18 @@ ORDER_SENSITIVE_JOKERS: frozenset[str] = frozenset(
         "j_ramen",
         "j_yorick",
         "j_caino",
+        "j_obelisk",
+        "j_vampire",
+        "j_throwback",
+        "j_campfire",
+        "j_hit_the_road",
+        "j_photograph",
+        "j_triboulet",
+        "j_ancient",
+        "j_idol",
+        "j_bloodstone",
+        "j_baron",
+        "j_hanging_chad",
     }
 )
 
@@ -65,6 +113,7 @@ class ScoreResult:
     expected_score: int = 0  # Includes EV of probabilistic effects (e.g. Lucky / Bloodstone)
     scoring_card_indices: list[int] = field(default_factory=list)
     rng_notes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     end_of_round_gold_dollars: int = 0
     blue_seal_triggers: int = 0
     glass_cards_played: int = 0
@@ -93,11 +142,16 @@ class ScoringContext:
     steel_deck_count: int
     stone_deck_count: int
     enhanced_deck_count: int
+    skips: int
     stencil_xmult: float
 
 
 def _resolve_joker_target(jokers: list[CardModel], idx: int, depth: int = 0) -> CardModel | None:
-    """Resolve Blueprint (copies right) and Brainstorm (copies leftmost) chains safely."""
+    """Resolve Blueprint (copies right) and Brainstorm (copies leftmost) chains safely.
+
+    Respects `blueprint_compat = false` (exported from Balatro `center.blueprint_compat` plus
+    the complete 29-Joker vanilla fallback list) when resolving copied targets (`depth > 0`).
+    """
     if depth > 6 or idx < 0 or idx >= len(jokers):
         return None
     j = jokers[idx]
@@ -109,6 +163,8 @@ def _resolve_joker_target(jokers: list[CardModel], idx: int, depth: int = 0) -> 
         if idx == 0:
             return None
         return _resolve_joker_target(jokers, 0, depth + 1)
+    if depth > 0 and ((not j.blueprint_compat) or (j.key in VANILLA_BLUEPRINT_INCOMPATIBLE)):
+        return None
     return j
 
 
@@ -178,7 +234,8 @@ def build_scoring_context(
             "j_gluttenous_joker",
         }
     )
-    has_held_order = bool(active_keys & {"j_shoot_the_moon", "j_raised_fist", "j_baron", "j_mime"})
+    has_held_add_mult = bool(active_keys & {"j_shoot_the_moon", "j_raised_fist"})
+    has_held_order = has_held_add_mult
 
     return ScoringContext(
         jokers=jokers,
@@ -200,6 +257,7 @@ def build_scoring_context(
         steel_deck_count=_deck_enhancement_count(state, "m_steel"),
         stone_deck_count=_deck_enhancement_count(state, "m_stone"),
         enhanced_deck_count=_deck_total_enhanced_count(state),
+        skips=int(state.run.skips or 0),
         stencil_xmult=stencil_xmult,
     )
 
@@ -211,6 +269,7 @@ def score_play(
     jokers_override: list[CardModel] | None = None,
     *,
     ctx: ScoringContext | None = None,
+    ev_hand_override: EvaluatedHand | None = None,
 ) -> ScoreResult:
     """Deterministically score `played_cards` (left-to-right) with `held_cards` remaining in hand."""
     if not played_cards:
@@ -226,12 +285,16 @@ def score_play(
     blind_key = ctx.blind_key
     prob_norm = ctx.prob_norm
 
-    ev_hand = evaluate_poker_hand(
-        played_cards,
-        four_fingers=ctx.four_fingers,
-        shortcut=ctx.shortcut,
-        smeared=smeared,
-        splash=ctx.splash,
+    ev_hand = (
+        ev_hand_override
+        if ev_hand_override is not None
+        else evaluate_poker_hand(
+            played_cards,
+            four_fingers=ctx.four_fingers,
+            shortcut=ctx.shortcut,
+            smeared=smeared,
+            splash=ctx.splash,
+        )
     )
     hand_type = ev_hand.hand_type
     scoring_cards = ev_hand.scoring_cards
@@ -281,9 +344,117 @@ def score_play(
 
     ev_mult = mult
     rng_notes: list[str] = []
+    warnings: list[str] = []
 
     if any(c.hidden for c in played_cards):
         rng_notes.append("Includes face-down card(s); hidden cards are conservatively treated as 0 bonus")
+
+    # Boss Blind non-blocking hazard warnings (The Ox, The Tooth, The Hook, Verdant Leaf)
+    if blind_key == "bl_ox":
+        most_played = state.current_round.most_played_poker_hand
+        if not most_played and state.poker_hands:
+            vis = [(k, v.played) for k, v in state.poker_hands.items() if v.visible]
+            if vis:
+                most_played = max(vis, key=lambda kv: kv[1])[0]
+        if most_played and hand_type == most_played and state.run.dollars > 0:
+            warnings.append(
+                f"The Ox sets money to $0 if you play {hand_type} (loses ${state.run.dollars})!"
+            )
+    elif blind_key == "bl_tooth":
+        warnings.append(f"The Tooth costs -$1 per played card (-${len(played_cards)} total)")
+    elif blind_key == "bl_hook" and held_cards:
+        has_held_value = any(
+            hc.enhancement in ("m_steel", "m_gold")
+            or hc.seal == "Blue"
+            or hc.effective_rank_id() in (12, 13)
+            for hc in held_cards
+        ) or any(rj is not None and rj.key == "j_blackboard" for rj in resolved_jokers)
+        if has_held_value:
+            warnings.append(
+                "The Hook randomly discards 2 held cards BEFORE scoring — Steel/Baron/Blue Seal/Blackboard values may drop!"
+            )
+            rng_notes.append("The Hook randomly discards 2 held cards before Phase 2")
+    elif blind_key == "bl_final_leaf" and any(c.debuff for c in played_cards):
+        warnings.append("Verdant Leaf debuffs all cards until 1 Joker is sold")
+
+    # =========================================================================
+    # PHASE 0: `context.before` Pre-Scoring Joker Scaling & Resets (not copied by Blueprint)
+    # =========================================================================
+    pre_chips_override: dict[int, float] = {}
+    pre_mult_override: dict[int, float] = {}
+    pre_xmult_override: dict[int, float] = {}
+    vampired_card_ids: set[int] = set()
+
+    for j in jokers:
+        if j.debuff or j.hidden:
+            continue
+        jk = j.key
+        ab = j.ability
+        jid = id(j)
+        if jk == "j_green_joker":
+            cur = float(ab.get("mult") or 0.0)
+            pre_mult_override[jid] = cur + _extra_num(j, "hand_add", 1.0)
+        elif jk == "j_ride_the_bus":
+            cur = float(ab.get("mult") or 0.0)
+            has_scoring_face = any(sc.is_face(pareidolia) and not sc.debuff for sc in scoring_cards)
+            if has_scoring_face:
+                pre_mult_override[jid] = 0.0
+                if cur > 0:
+                    warnings.append(
+                        f"Ride the Bus resets from +{int(cur)} Mult to 0 (scoring face card played)"
+                    )
+            else:
+                pre_mult_override[jid] = cur + _extra_num(j, default=1.0)
+        elif jk == "j_obelisk":
+            cur_xm = float(ab.get("x_mult") or 1.0)
+            played_after = (h_stats.played if h_stats else 0) + 1
+            if state.poker_hands:
+                # Matches Balatro 1.0.1o `state_events.lua:574` + `card.lua:3545`:
+                # `hands[hand_type].played` increments BEFORE `context.before`, so ties reset too!
+                has_other_ge = any(
+                    k != hand_type and v.visible and v.played >= played_after
+                    for k, v in state.poker_hands.items()
+                )
+                obelisk_resets = not has_other_ge
+            else:
+                obelisk_resets = state.current_round.most_played_poker_hand == hand_type
+            if obelisk_resets:
+                pre_xmult_override[jid] = 1.0
+                if cur_xm > 1.0:
+                    warnings.append(
+                        f"Obelisk resets from ×{cur_xm:.1f} to ×1.0 (playing most-played hand '{hand_type}')"
+                    )
+            else:
+                pre_xmult_override[jid] = cur_xm + _extra_num(j, default=0.2)
+        elif jk in ("j_trousers", "j_spare_trousers"):
+            cur = float(ab.get("mult") or _extra_num(j, "mult", 0.0))
+            if "Two Pair" in contained or "Full House" in contained:
+                pre_mult_override[jid] = cur + _extra_num(j, default=2.0)
+        elif jk == "j_square":
+            if len(played_cards) == 4:
+                cur = _extra_num(j, "chips", 0.0)
+                pre_chips_override[jid] = cur + _extra_num(j, "chip_mod", 4.0)
+        elif jk == "j_runner":
+            if "Straight" in contained:
+                cur = _extra_num(j, "chips", 0.0)
+                pre_chips_override[jid] = cur + _extra_num(j, "chip_mod", 15.0)
+        elif jk == "j_vampire":
+            stripped = 0
+            for sc in scoring_cards:
+                if sc.enhancement and not sc.debuff and not sc.hidden and id(sc) not in vampired_card_ids:
+                    vampired_card_ids.add(id(sc))
+                    stripped += 1
+            if stripped > 0:
+                gain = _extra_num(j, default=0.1) * stripped
+                cur_xm = float(ab.get("x_mult") or 1.0)
+                pre_xmult_override[jid] = cur_xm + gain
+                warnings.append(
+                    f"Vampire strips enhancements from {stripped} scoring card(s) (+{gain:.1f} XMult)"
+                )
+
+    wee_jokers = [j for j in jokers if not j.debuff and not j.hidden and j.key == "j_wee"]
+    for wj in wee_jokers:
+        pre_chips_override[id(wj)] = _extra_num(wj, "chips", 0.0)
 
     first_face_card_id: int | None = None
     for sc in scoring_cards:
@@ -307,7 +478,9 @@ def score_play(
     for sc_idx, sc in enumerate(scoring_cards):
         if sc.debuff or sc.hidden:
             continue
-        if sc.enhancement == "m_glass":
+        sc_enh = None if id(sc) in vampired_card_ids else sc.enhancement
+        sc_is_stone = sc.is_stone and (id(sc) not in vampired_card_ids)
+        if sc_enh == "m_glass":
             glass_cards_played += 1
 
         retriggers = 1 + (1 if sc.seal == "Red" else 0)
@@ -331,27 +504,27 @@ def score_play(
 
         for _ in range(retriggers):
             card_chips = float(sc.effective_nominal())
-            if sc.is_stone:
+            if sc_is_stone:
                 card_chips += float(sc.ability.get("bonus") or 50)
-            elif sc.enhancement == "m_bonus":
+            elif sc_enh == "m_bonus":
                 card_chips += float(sc.ability.get("bonus") or 30)
             card_chips += float(sc.ability.get("perma_bonus") or 0)
             if sc.edition == "foil":
                 card_chips += 50.0
             chips += card_chips
 
-            if sc.enhancement == "m_mult":
+            if sc_enh == "m_mult":
                 m_add = float(sc.ability.get("mult") or 4.0)
                 mult += m_add
                 ev_mult += m_add
-            elif sc.enhancement == "m_lucky":
+            elif sc_enh == "m_lucky":
                 p = min(1.0, prob_norm / 5.0)
                 ev_mult += 20.0 * p
                 if p >= 1.0:
                     mult += 20.0
                 elif not any(n.startswith("Lucky card") for n in rng_notes):
                     rng_notes.append(f"Lucky card (+20 Mult @ {int(p * 100)}%)")
-            elif sc.enhancement == "m_glass":
+            elif sc_enh == "m_glass":
                 mult *= 2.0
                 ev_mult *= 2.0
 
@@ -361,6 +534,10 @@ def score_play(
             elif sc.edition == "polychrome":
                 mult *= 1.5
                 ev_mult *= 1.5
+
+            if rank_id == 2 and wee_jokers:
+                for wj in wee_jokers:
+                    pre_chips_override[id(wj)] += _extra_num(wj, "chip_mod", 8.0)
 
             for rj in resolved_jokers:
                 if rj is None:
@@ -487,10 +664,13 @@ def score_play(
     # =========================================================================
     # PHASE 3: Main Joker Row (left-to-right) + Editions + Baseball Card
     # =========================================================================
-    all_held_black = bool(held_cards) and all(
-        (hc.matches_suit("S", smeared) or hc.matches_suit("C", smeared))
+    # Matches Balatro 1.0.1o `card.lua` Blackboard: empty held hand triggers ×3 (0 == 0),
+    # while any held Stone Card (or hidden card) breaks Blackboard.
+    all_held_black = all(
+        (not hc.is_stone)
+        and (not hc.hidden)
+        and (hc.matches_suit("S", smeared) or hc.matches_suit("C", smeared))
         for hc in held_cards
-        if not hc.is_stone and not hc.hidden
     )
 
     for raw_j, rj in zip(jokers, resolved_jokers):
@@ -625,11 +805,12 @@ def score_play(
                     mult *= xm
                     ev_mult *= xm
             else:
-                chips += _extract_generic_chips(rj)
-                g_mult = _extract_generic_add_mult(rj)
+                rjid = id(rj)
+                chips += pre_chips_override[rjid] if rjid in pre_chips_override else _extract_generic_chips(rj)
+                g_mult = pre_mult_override[rjid] if rjid in pre_mult_override else _extract_generic_add_mult(rj)
                 mult += g_mult
                 ev_mult += g_mult
-                g_xmult = _extract_generic_x_mult(rj, ctx)
+                g_xmult = pre_xmult_override[rjid] if rjid in pre_xmult_override else _extract_generic_x_mult(rj, ctx)
                 if g_xmult > 1.0:
                     mult *= g_xmult
                     ev_mult *= g_xmult
@@ -678,6 +859,7 @@ def score_play(
         expected_score=ev_total,
         scoring_card_indices=[c.index for c in scoring_cards],
         rng_notes=rng_notes,
+        warnings=warnings,
         end_of_round_gold_dollars=end_gold_dollars,
         blue_seal_triggers=blue_seals,
         glass_cards_played=glass_cards_played,
@@ -731,7 +913,7 @@ def _extract_generic_add_mult(rj: CardModel) -> float:
         return float(ab["mult"])
     ex = ab.get("extra")
     if isinstance(ex, dict) and isinstance(ex.get("mult"), (int, float)):
-        if rj.key in ("j_gros_michel", "j_popcorn", "j_red_card", "j_spare_trousers", "j_flash"):
+        if rj.key in ("j_gros_michel", "j_popcorn", "j_red_card", "j_trousers", "j_spare_trousers", "j_flash"):
             return float(ex["mult"])
     return 0.0
 
@@ -746,6 +928,12 @@ def _extract_generic_x_mult(rj: CardModel, ctx: ScoringContext | None = None) ->
         raw_tally = ab.get("driver_tally")
         enh_n = int(raw_tally) if isinstance(raw_tally, (int, float)) else (ctx.enhanced_deck_count if ctx else 0)
         return _extra_num(rj, default=3.0) if enh_n >= 16 else 1.0
+    if rj.key == "j_throwback":
+        raw_xm = ab.get("x_mult")
+        if isinstance(raw_xm, (int, float)) and raw_xm > 1.0:
+            return float(raw_xm)
+        skips = ctx.skips if ctx else 0
+        return 1.0 + _extra_num(rj, default=0.25) * skips if skips > 0 else 1.0
     for k in ("x_mult", "caino_xmult"):
         v = ab.get(k)
         if isinstance(v, (int, float)) and v > 1.0:
@@ -880,7 +1068,14 @@ def suggest_optimal_joker_order(
         return None
 
     base_ctx = build_scoring_context(state, jokers_override=jokers)
-    current_res = score_play(state, played_cards, held_cards, ctx=base_ctx)
+    ev_hand = evaluate_poker_hand(
+        played_cards,
+        four_fingers=base_ctx.four_fingers,
+        shortcut=base_ctx.shortcut,
+        smeared=base_ctx.smeared,
+        splash=base_ctx.splash,
+    )
+    current_res = score_play(state, played_cards, held_cards, ctx=base_ctx, ev_hand_override=ev_hand)
     best_score = current_res.total_score
     best_perm: tuple[int, ...] | None = None
     best_res = current_res
@@ -894,9 +1089,34 @@ def suggest_optimal_joker_order(
     if not has_order_sensitive:
         return None
 
+    # Pre-reuse invariant context fields across all permutations (Joker order never changes hand evaluation or deck counts!)
     for perm in itertools.permutations(range(n)):
         cand_jokers = [jokers[i] for i in perm]
-        res = score_play(state, played_cards, held_cards, jokers_override=cand_jokers)
+        cand_resolved = [_resolve_joker_target(cand_jokers, i) for i in range(n)]
+        cand_ctx = ScoringContext(
+            jokers=cand_jokers,
+            resolved_jokers=cand_resolved,
+            four_fingers=base_ctx.four_fingers,
+            shortcut=base_ctx.shortcut,
+            smeared=base_ctx.smeared,
+            splash=base_ctx.splash,
+            pareidolia=base_ctx.pareidolia,
+            blind_key=base_ctx.blind_key,
+            prob_norm=base_ctx.prob_norm,
+            mime_count=sum(1 for rj in cand_resolved if rj is not None and rj.key == "j_mime"),
+            baseball_count=sum(1 for rj in cand_resolved if rj is not None and rj.key == "j_baseball"),
+            has_observatory=base_ctx.has_observatory,
+            has_hanging_chad=base_ctx.has_hanging_chad,
+            has_photograph=base_ctx.has_photograph,
+            has_played_order_joker=base_ctx.has_played_order_joker,
+            has_held_order_joker=base_ctx.has_held_order_joker,
+            steel_deck_count=base_ctx.steel_deck_count,
+            stone_deck_count=base_ctx.stone_deck_count,
+            enhanced_deck_count=base_ctx.enhanced_deck_count,
+            skips=base_ctx.skips,
+            stencil_xmult=base_ctx.stencil_xmult,
+        )
+        res = score_play(state, played_cards, held_cards, ctx=cand_ctx, ev_hand_override=ev_hand)
         if res.total_score > best_score:
             best_score = res.total_score
             best_perm = perm
@@ -942,32 +1162,56 @@ def fast_reorder_score_probe(
     played: list[CardModel],
     held: list[CardModel],
     ctx: ScoringContext,
+    base_ev: EvaluatedHand | None = None,
 ) -> int:
     """O(k) fast score probe to catch reorder-dependent lethal plays during 1,585-subset sweeps."""
-    opt_held = _order_held_cards_optimal(held) if (ctx.has_held_order_joker or any(c.enhancement == "m_steel" for c in held)) else held
-    held_changed = [c.index for c in opt_held] != [c.index for c in held]
+    # Held-card order ONLY affects score when a held +Mult Joker (Shoot the Moon / Raised Fist) coexists with Steel/Baron!
+    if ctx.has_held_order_joker:
+        opt_held = _order_held_cards_optimal(held)
+        held_changed = [c.index for c in opt_held] != [c.index for c in held]
+    else:
+        opt_held = held
+        held_changed = False
 
+    scoring = base_ev.scoring_cards if base_ev is not None else played
     best = 0
-    if len(played) >= 2 and (ctx.has_hanging_chad or ctx.has_photograph):
-        # Put highest multiplicative/retrigger card in slot 0 (Hanging Chad / Photograph anchor!)
-        top_card = max(played, key=lambda c: _played_card_trigger_weight(c, ctx))
-        rest = [c for c in played if c is not top_card]
-        cand = [top_card] + rest
-        if [c.index for c in cand] != [c.index for c in played] or held_changed:
-            best = max(best, score_play(state, cand, opt_held, ctx=ctx).total_score)
+    if len(scoring) >= 2 and (ctx.has_hanging_chad or ctx.has_photograph):
+        # Put highest multiplicative/retrigger scoring card in slot 0 (Hanging Chad / Photograph anchor!)
+        top_card = max(scoring, key=lambda c: _played_card_trigger_weight(c, ctx))
+        if top_card is not scoring[0] or held_changed:
+            new_scoring = [top_card] + [c for c in scoring if c is not top_card]
+            if base_ev is not None:
+                cand_ev = EvaluatedHand(
+                    hand_type=base_ev.hand_type,
+                    scoring_cards=new_scoring,
+                    contained_hands=base_ev.contained_hands,
+                )
+                best = max(best, score_play(state, played, opt_held, ctx=ctx, ev_hand_override=cand_ev).total_score)
+            else:
+                best = max(best, score_play(state, new_scoring, opt_held, ctx=ctx).total_score)
 
-    if len(played) >= 2 and any(c.enhancement == "m_glass" or c.edition == "polychrome" for c in played):
-        cand_std = sorted(
-            played,
+    if len(scoring) >= 2 and any(
+        c.enhancement == "m_glass" or c.edition == "polychrome" for c in scoring
+    ) and any(c.enhancement == "m_mult" or c.edition == "holo" for c in scoring):
+        cand_scoring = sorted(
+            scoring,
             key=lambda c: (
                 2 if (c.enhancement == "m_glass" or c.edition == "polychrome") else (0 if (c.enhancement == "m_mult" or c.edition == "holo") else 1),
                 c.index,
             ),
         )
-        if [c.index for c in cand_std] != [c.index for c in played] or held_changed:
-            best = max(best, score_play(state, cand_std, opt_held, ctx=ctx).total_score)
+        if [c.index for c in cand_scoring] != [c.index for c in scoring] or held_changed:
+            if base_ev is not None:
+                cand_ev = EvaluatedHand(
+                    hand_type=base_ev.hand_type,
+                    scoring_cards=cand_scoring,
+                    contained_hands=base_ev.contained_hands,
+                )
+                best = max(best, score_play(state, played, opt_held, ctx=ctx, ev_hand_override=cand_ev).total_score)
+            else:
+                best = max(best, score_play(state, cand_scoring, opt_held, ctx=ctx).total_score)
     elif held_changed:
-        best = max(best, score_play(state, played, opt_held, ctx=ctx).total_score)
+        best = max(best, score_play(state, played, opt_held, ctx=ctx, ev_hand_override=base_ev).total_score)
 
     return best
 
@@ -993,20 +1237,31 @@ def suggest_optimal_hand_order(
     played_set = set(played_indices)
     cur_played = [c for c in hand if c.index in played_set]
     cur_held = [c for c in hand if c.index not in played_set]
-    cur_res = score_play(state, cur_played, cur_held, ctx=ctx)
+    base_ev = evaluate_poker_hand(
+        cur_played,
+        four_fingers=ctx.four_fingers,
+        shortcut=ctx.shortcut,
+        smeared=ctx.smeared,
+        splash=ctx.splash,
+    )
+    cur_res = score_play(state, cur_played, cur_held, ctx=ctx, ev_hand_override=base_ev)
     if not cur_res.allowed:
         return None
 
     opt_held = _order_held_cards_optimal(cur_held)
 
+    scoring_list = base_ev.scoring_cards
+    scoring_ids = {id(c) for c in scoring_list}
+    non_scoring_list = [c for c in cur_played if id(c) not in scoring_ids]
+
     # Check if played-card permutation can change score at all
-    played_sensitive = len(cur_played) > 1 and (
+    played_sensitive = len(scoring_list) > 1 and (
         ctx.has_played_order_joker
         or any(
             c.enhancement in ("m_glass", "m_mult", "m_lucky")
             or c.edition in ("polychrome", "holo")
             or c.seal == "Red"
-            for c in cur_played
+            for c in scoring_list
         )
     )
 
@@ -1014,16 +1269,23 @@ def suggest_optimal_hand_order(
     best_res = cur_res
     best_played = cur_played
 
-    if played_sensitive and len(cur_played) <= 5:
-        for perm in itertools.permutations(cur_played):
-            cand_played = list(perm)
-            res = score_play(state, cand_played, opt_held, ctx=ctx)
+    if played_sensitive and len(scoring_list) <= 5:
+        # Permuting only the scoring cards (2! for Pair vs 5! with dead kickers) is exact and up to 60x faster!
+        for perm in itertools.permutations(scoring_list):
+            perm_scoring = list(perm)
+            cand_played = perm_scoring + non_scoring_list
+            cand_ev = EvaluatedHand(
+                hand_type=base_ev.hand_type,
+                scoring_cards=perm_scoring,
+                contained_hands=base_ev.contained_hands,
+            )
+            res = score_play(state, cand_played, opt_held, ctx=ctx, ev_hand_override=cand_ev)
             if res.total_score > best_score:
                 best_score = res.total_score
                 best_res = res
                 best_played = cand_played
     else:
-        res_h = score_play(state, cur_played, opt_held, ctx=ctx)
+        res_h = score_play(state, cur_played, opt_held, ctx=ctx, ev_hand_override=base_ev)
         if res_h.total_score > best_score:
             best_score = res_h.total_score
             best_res = res_h

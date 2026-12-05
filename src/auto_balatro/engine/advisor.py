@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
+from auto_balatro.engine.hand_eval import evaluate_poker_hand
 from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary
 from auto_balatro.engine.scorer import (
+    VANILLA_BLUEPRINT_INCOMPATIBLE,
     build_scoring_context,
     fast_reorder_score_probe,
     generate_candidate_plays,
@@ -15,6 +18,39 @@ from auto_balatro.engine.scorer import (
     suggest_optimal_joker_order,
 )
 from auto_balatro.models import CardModel, GameStateModel
+
+S_TIER_SHOP_JOKERS: frozenset[str] = frozenset(
+    {
+        "j_blueprint",
+        "j_brainstorm",
+        "j_baron",
+        "j_mime",
+        "j_dna",
+        "j_invisible",
+        "j_triboulet",
+        "j_perkeo",
+        "j_yorick",
+        "j_caino",
+        "j_chicot",
+    }
+)
+
+FACE_BUILD_JOKERS: frozenset[str] = frozenset(
+    {
+        "j_baron",
+        "j_photograph",
+        "j_sock_and_buskin",
+        "j_triboulet",
+        "j_smiley",
+        "j_scary_face",
+        "j_pareidolia",
+        "j_shoot_the_moon",
+        "j_midas_mask",
+        "j_reserved_parking",
+        "j_business",
+        "j_faceless",
+    }
+)
 
 
 def _serialize_card_entry(c: CardModel, *, include_cost: bool = False) -> dict[str, Any]:
@@ -130,6 +166,11 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
             "debuff": j.debuff,
             "rental": j.rental,
             "perishable": j.perish_tally,
+            **(
+                {"blueprint_compat": False}
+                if (not j.blueprint_compat or j.key in VANILLA_BLUEPRINT_INCOMPATIBLE)
+                else {}
+            ),
             "effect": j.effect_text,
         }
         for j in state.jokers.cards
@@ -140,6 +181,8 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         {"index": c.index, "name": c.name, "key": c.key, "set": c.set, "effect": c.effect_text}
         for c in state.consumables.cards
     ]
+
+    smart_pauses: list[str] = []
 
     # Phase-specific analysis
     if state.win_screen_active:
@@ -167,7 +210,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         if highlighted:
             held_now = [c for c in hand_cards if not c.highlighted]
             hl_res = score_play(state, highlighted, held_now, ctx=ctx)
-            out["player_currently_highlighted"] = {
+            hl_entry: dict[str, Any] = {
                 "cards": [c.short_label() for c in highlighted],
                 "indices": [c.index for c in highlighted],
                 "allowed": hl_res.allowed,
@@ -179,6 +222,9 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 "glass_cards_played": hl_res.glass_cards_played,
                 "rng_notes": hl_res.rng_notes,
             }
+            if hl_res.warnings:
+                hl_entry["warnings"] = hl_res.warnings
+            out["player_currently_highlighted"] = hl_entry
 
         # 2. Phase A: Enumerate legal subsets (100% exact up to 12 free cards; structure-aware for >12 cards)
         max_play = min(state.hand.highlighted_limit or 5, len(hand_cards))
@@ -195,10 +241,17 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         for played in play_subsets:
             played_ids = {id(c) for c in played}
             held = [c for c in hand_cards if id(c) not in played_ids]
-            res = score_play(state, played, held, ctx=ctx)
+            ev_hand = evaluate_poker_hand(
+                played,
+                four_fingers=ctx.four_fingers,
+                shortcut=ctx.shortcut,
+                smeared=ctx.smeared,
+                splash=ctx.splash,
+            )
+            res = score_play(state, played, held, ctx=ctx, ev_hand_override=ev_hand)
             if not res.allowed:
                 continue
-            fast_probe = fast_reorder_score_probe(state, played, held, ctx)
+            fast_probe = fast_reorder_score_probe(state, played, held, ctx, base_ev=ev_hand)
             potential_score = max(res.total_score, fast_probe)
             effective_blue = min(res.blue_seal_triggers, free_cons_slots)
             candidates.append(
@@ -216,6 +269,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "end_of_round_gold_dollars": res.end_of_round_gold_dollars,
                     "blue_seal_planet_if_lethal": effective_blue if (res.total_score >= chips_remaining) else 0,
                     "rng_notes": res.rng_notes,
+                    **({"warnings": res.warnings} if res.warnings else {}),
                     "_potential_score": potential_score,
                     "_raw_blue_seals": res.blue_seal_triggers,
                     "_played_objs": played,
@@ -334,6 +388,51 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "recommended_hand_order": top_cand["recommended_hand_order"],
                 }
 
+            # Multi-hand pace tracker
+            best_possible = out.get("joker_reorder_opportunity", {}).get(
+                "reordered_score", top_cand["_effective_best"]
+            )
+            hands_left = max(0, state.current_round.hands_left)
+            avg_needed = math.ceil(chips_remaining / hands_left) if hands_left > 0 else chips_remaining
+            hands_needed = math.ceil(chips_remaining / best_possible) if best_possible > 0 else 99
+            if best_possible >= chips_remaining:
+                pace_status = "lethal_now"
+            elif best_possible >= avg_needed:
+                pace_status = "on_pace"
+            else:
+                pace_status = "behind_pace"
+            out["multi_hand_pace"] = {
+                "hands_left": hands_left,
+                "avg_chips_needed_per_hand": avg_needed,
+                "best_play_score": best_possible,
+                "hands_needed_at_current_best": hands_needed,
+                "on_pace": best_possible >= avg_needed,
+                "status": pace_status,
+            }
+
+            # Smart Pause triggers for SELECTING_HAND
+            if hands_left == 1 and best_possible < chips_remaining:
+                smart_pauses.append(
+                    f"Survival danger: final hand and best play ({best_possible:,}) is short of target ({chips_remaining:,})."
+                )
+            if top_cand["glass_cards_played"] > 0:
+                has_glass_free_lethal = (
+                    lethal_value_play is not None and lethal_value_play.get("glass_cards_played", 1) == 0
+                )
+                total_glass_in_deck = (
+                    state.full_deck_summary.enhancement_counts.get("m_glass", 0)
+                    if state.full_deck_summary
+                    else sum(1 for c in (*hand_cards, *state.deck_remaining.cards) if c.enhancement == "m_glass")
+                )
+                if not has_glass_free_lethal and total_glass_in_deck <= 2 and best_possible >= avg_needed:
+                    smart_pauses.append(
+                        f"Scarce Glass shatter risk: top play uses {top_cand['glass_cards_played']}/{max(1, total_glass_in_deck)} "
+                        f"Glass card(s) with no Glass-free lethal alternative."
+                    )
+            for w in top_cand.get("warnings", []):
+                if any(tok in w for tok in ("Obelisk resets", "Ride the Bus resets", "The Ox sets money to $0")):
+                    smart_pauses.append(f"Hazard on top play: {w}")
+
         # Tactical notes (Purple Seals & Blue Seals vs Consumable slot capacity!)
         notes: list[str] = []
         purple_seals = [c.short_label() for c in hand_cards if c.seal == "Purple" and not c.debuff]
@@ -382,12 +481,61 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         if ds:
             out["deck_summary"] = ds
 
+        jokers_full = state.jokers.limit > 0 and state.jokers.count >= state.jokers.limit
+        for sj in state.shop.jokers.cards:
+            if sj.key in S_TIER_SHOP_JOKERS or sj.rarity == 4:
+                if jokers_full and sj.edition != "negative":
+                    smart_pauses.append(
+                        f"S-tier Joker '{sj.name}' (${sj.cost}) in Shop while Joker slots are FULL "
+                        f"({state.jokers.count}/{state.jokers.limit}) — decide what to sell or skip."
+                    )
+                else:
+                    smart_pauses.append(
+                        f"Run-defining Joker '{sj.name}' (${sj.cost}) appeared in Shop."
+                    )
+        for sb in state.shop.boosters.cards:
+            if "spectral" in sb.key.lower() or "spectral" in sb.name.lower():
+                smart_pauses.append(
+                    f"Spectral Pack '{sb.name}' (${sb.cost}) in Shop — high-variance/destructive choices."
+                )
+        for sv in state.shop.vouchers.cards:
+            if sv.key in ("v_hieroglyph", "v_petroglyph"):
+                smart_pauses.append(
+                    f"Ante-reset Voucher '{sv.name}' (${sv.cost}) in Shop — permanently trades -1 hand/discard for -1 Ante."
+                )
+
     elif state.phase == "BLIND_SELECT":
         out["blinds_preview"] = state.blinds.choices
         out["blind_on_deck"] = state.blinds.blind_on_deck
+        out["can_reroll_boss"] = state.blinds.can_reroll_boss
+        if state.blinds.boss_rerolled:
+            out["boss_rerolled"] = True
         ds = _format_deck_summary(state)
         if ds:
             out["deck_summary"] = ds
+
+        boss_choice = state.blinds.choices.get("boss") if isinstance(state.blinds.choices, dict) else None
+        if isinstance(boss_choice, dict):
+            bkey = str(boss_choice.get("key") or "")
+            reroll_hint = " (Boss Reroll available for $10!)" if state.blinds.can_reroll_boss else ""
+            active_jkeys = {j.key for j in state.jokers.cards if not j.debuff}
+            if bkey == "bl_plant" and (active_jkeys & FACE_BUILD_JOKERS):
+                smart_pauses.append(
+                    f"Build-counter Boss Blind ahead: The Plant debuffs all face cards{reroll_hint}."
+                )
+            elif bkey == "bl_ox" and state.run.dollars >= 15:
+                mp = state.current_round.most_played_poker_hand or "most-played hand"
+                smart_pauses.append(
+                    f"Economy-wipe Boss Blind ahead: The Ox sets ${state.run.dollars} to $0 if you play {mp}{reroll_hint}."
+                )
+            elif bkey == "bl_needle" and state.blinds.blind_on_deck == "Boss":
+                smart_pauses.append(
+                    f"One-shot Boss Blind on deck: The Needle (1 hand only){reroll_hint}."
+                )
+            elif bkey == "bl_final_leaf" and state.blinds.blind_on_deck == "Boss":
+                smart_pauses.append(
+                    f"Finisher Boss on deck: Verdant Leaf (debuffs all cards until 1 Joker is sold){reroll_hint}."
+                )
 
     elif state.is_pack_phase and state.pack:
         out["pack"] = {
@@ -403,10 +551,25 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         if ds:
             out["deck_summary"] = ds
 
+        if state.phase == "SPECTRAL_PACK":
+            smart_pauses.append(
+                "Spectral Pack is open — high-variance/destructive cards inside (confirm pick or skip)."
+            )
+        elif state.phase == "BUFFOON_PACK":
+            jokers_full = state.jokers.limit > 0 and state.jokers.count >= state.jokers.limit
+            for pc in state.pack.cards:
+                if (pc.key in S_TIER_SHOP_JOKERS or pc.rarity == 4) and jokers_full and pc.edition != "negative":
+                    smart_pauses.append(
+                        f"S-tier Joker '{pc.name}' in Buffoon Pack while Joker slots are FULL — sell a Joker before picking or skip."
+                    )
+
     elif state.phase == "ROUND_EVAL":
         out["note"] = "Blind cleared! Waiting at Round Evaluation screen (`cash_out` enters the Shop)."
     elif state.phase == "GAME_OVER":
         out["note"] = "Run ended (`won=true` if Ante 8 cleared, otherwise defeated)."
+
+    if smart_pauses:
+        out["smart_pause_triggers"] = smart_pauses
 
     out["compute_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     return out
