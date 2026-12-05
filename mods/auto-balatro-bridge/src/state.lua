@@ -4,7 +4,7 @@
 local json = require("auto_balatro.json")
 
 local M = {
-  BRIDGE_SCHEMA_VERSION = 4,
+  BRIDGE_SCHEMA_VERSION = 5,
 }
 
 local PACK_STATE_NAMES = {
@@ -419,6 +419,22 @@ function M.is_base_queue_idle()
   return true
 end
 
+function M.is_round_eval_ready()
+  if not G or G.STATE ~= G.STATES.ROUND_EVAL then
+    return false
+  end
+  -- Allow `continue_endless` immediately when Ante 8 victory overlay is active
+  if G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil then
+    return (G.screenwipe == nil)
+  end
+  -- Ready as soon as G.round_eval is mounted and blocking base-queue reward events finish
+  -- (guarantees `G.GAME.current_round.dollars` is populated and `cash_out_button` is ready!).
+  return G.round_eval ~= nil
+    and G.STATE_COMPLETE == true
+    and G.screenwipe == nil
+    and M.is_base_queue_idle()
+end
+
 function M.is_ready_for_input()
   if not G then
     return false
@@ -426,7 +442,10 @@ function M.is_ready_for_input()
   if G.STATE == G.STATES.GAME_OVER or G.STATE == G.STATES.MENU then
     return (G.screenwipe == nil)
   end
-  -- Allow `continue_endless` when Ante 8 victory overlay is displayed
+  if G.STATE == G.STATES.ROUND_EVAL then
+    return M.is_round_eval_ready()
+  end
+  -- Allow `continue_endless` if victory overlay is active in any state
   if G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil then
     return (G.screenwipe == nil)
   end
@@ -508,6 +527,28 @@ function M.get_gamestate(opts)
     end
   end
 
+  -- Active (unspent) Skip / Diet Cola Tags
+  local active_tags = {}
+  if type(gm.tags) == "table" then
+    for _, t in ipairs(gm.tags) do
+      if type(t) == "table" and not t.triggered then
+        local tkey = t.key or ""
+        local tname = t.name or tkey
+        if tkey ~= "" and G.localization and G.localization.descriptions and G.localization.descriptions.Tag and G.localization.descriptions.Tag[tkey] then
+          tname = G.localization.descriptions.Tag[tkey].name or tname
+        end
+        local entry = {
+          key = tkey,
+          name = tname,
+        }
+        if tkey == "tag_orbital" and t.ability and type(t.ability.orbital_hand) == "string" then
+          entry.orbital_hand = t.ability.orbital_hand
+        end
+        active_tags[#active_tags + 1] = entry
+      end
+    end
+  end
+
   res.run = {
     ante = (gm.round_resets and gm.round_resets.ante) or 0,
     round = gm.round or 0,
@@ -529,6 +570,7 @@ function M.get_gamestate(opts)
     last_tarot_planet_key = last_tp_key,
     last_tarot_planet_name = last_tp_name,
     used_vouchers = json.array(vouchers),
+    active_tags = json.array(active_tags),
     consumeable_usage_total = usage,
   }
 

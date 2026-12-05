@@ -523,7 +523,7 @@ ENDPOINTS.health = function(_params)
   local res = {
     status = "ok",
     mod = "auto-balatro-bridge",
-    version = "0.3.1",
+    version = "0.4.0",
     bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
     phase = state_mod.get_state_name(G and G.STATE),
     ready_for_input = state_mod.is_ready_for_input(),
@@ -791,17 +791,17 @@ ENDPOINTS.play = function(params)
     if G.STATE == G.STATES.GAME_OVER then
       return true
     end
+    if state_mod.is_round_eval_ready() then
+      return true
+    end
     if not state_mod.is_ready_for_input() then
       return false
-    end
-    if G.STATE == G.STATES.ROUND_EVAL then
-      return true
     end
     if G.STATE == G.STATES.SELECTING_HAND and G.GAME.current_round.hands_left < prev_hands_left and G.hand and #G.hand.cards > 0 then
       return true
     end
     return false
-  end, 15.0)
+  end, 25.0)
 end
 
 -- Discard cards (optional atomic `joker_order` / `hand_order` / `toast_text`)
@@ -990,6 +990,9 @@ ENDPOINTS.cash_out = function(params)
   params = params or {}
   if not G or G.STATE ~= G.STATES.ROUND_EVAL then
     return err_resp("INVALID_STATE", "Not in ROUND_EVAL phase")
+  end
+  if not state_mod.is_round_eval_ready() then
+    return err_resp("BUSY", "Round reward evaluation is still finishing (cash_out_button not ready yet)")
   end
   G.FUNCS.cash_out({ config = {} })
   if params.wait == false then

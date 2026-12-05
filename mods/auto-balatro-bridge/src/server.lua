@@ -185,7 +185,7 @@ local function step_client(c, dt)
       elseif http_method == "GET" then
         send_http_json(c.sock, 200, "OK", {
           service = "auto-balatro-bridge",
-          version = "0.3.0",
+          version = "0.4.0",
           bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
           phase = state_mod.get_state_name(G and G.STATE),
         })
