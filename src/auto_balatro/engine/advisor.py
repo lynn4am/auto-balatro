@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from auto_balatro.engine.hand_eval import evaluate_poker_hand
-from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary
+from auto_balatro.engine.probabilities import compute_discard_outs, compute_economy_summary, is_value_hold_card
 from auto_balatro.engine.scorer import (
     VANILLA_BLUEPRINT_INCOMPATIBLE,
     build_representative_hand,
@@ -52,6 +52,58 @@ FACE_BUILD_JOKERS: frozenset[str] = frozenset(
         "j_faceless",
     }
 )
+
+
+RANK_ID_TO_LABEL: dict[int, str] = {
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "T",
+    11: "J",
+    12: "Q",
+    13: "K",
+    14: "A",
+}
+
+
+def _compute_hidden_rank_bounds(hand_cards: list[CardModel], sort_mode: str | None) -> dict[int, str]:
+    """Compute public rank-range hints for face-down hand cards ONLY when hand is demonstrably rank-sorted (`desc`)."""
+    if sort_mode not in (None, "desc") or not any(c.hidden for c in hand_cards):
+        return {}
+
+    visible_ranks = [
+        (pos, c.effective_rank_id())
+        for pos, c in enumerate(hand_cards)
+        if not c.hidden and not c.is_stone and c.effective_rank_id() >= 2
+    ]
+    if not visible_ranks:
+        return {}
+    # Verify monotonic non-increasing rank order across visible cards (protects against manual drag or suit sort!)
+    for i in range(len(visible_ranks) - 1):
+        if visible_ranks[i][1] < visible_ranks[i + 1][1]:
+            return {}
+
+    bounds: dict[int, str] = {}
+    for pos, c in enumerate(hand_cards):
+        if not c.hidden:
+            continue
+        left_hi = next((r for p, r in reversed(visible_ranks) if p < pos), None)
+        right_lo = next((r for p, r in visible_ranks if p > pos), None)
+        if left_hi is not None and right_lo is not None:
+            if right_lo == left_hi:
+                bounds[c.index] = RANK_ID_TO_LABEL.get(left_hi, str(left_hi))
+            else:
+                bounds[c.index] = f"{RANK_ID_TO_LABEL.get(right_lo, str(right_lo))}..{RANK_ID_TO_LABEL.get(left_hi, str(left_hi))}"
+        elif left_hi is not None:
+            bounds[c.index] = f"<={RANK_ID_TO_LABEL.get(left_hi, str(left_hi))}"
+        elif right_lo is not None:
+            bounds[c.index] = f">={RANK_ID_TO_LABEL.get(right_lo, str(right_lo))}"
+    return bounds
 
 
 def _serialize_card_entry(c: CardModel, *, include_cost: bool = False) -> dict[str, Any]:
@@ -116,6 +168,13 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         "phase": effective_phase,
         "ready_for_input": state.ready_for_input,
     }
+    if state.fps is not None:
+        out["fps"] = state.fps
+        if state.fps < 10:
+            out["low_fps_warning"] = (
+                f"Balatro is throttled to ~{state.fps} FPS (likely occluded window / macOS App Nap). "
+                "Uncover a corner of the Balatro window to restore 10-15x faster animations!"
+            )
 
     if state.stage != "RUN":
         out["note"] = "Not currently inside an active Balatro run (on main menu or splash)."
@@ -200,6 +259,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         hand_cards = state.hand.cards
         ctx = build_scoring_context(state)
 
+        hidden_bounds = _compute_hidden_rank_bounds(hand_cards, state.hand.sort_mode)
         out["hand"] = [
             {
                 "index": c.index,
@@ -207,6 +267,7 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                 "highlighted": c.highlighted,
                 "forced_selection": c.forced_selection,
                 "debuff": c.debuff,
+                **({"rank_bounds": hidden_bounds[c.index]} if c.index in hidden_bounds else {}),
             }
             for c in hand_cards
         ]
@@ -507,8 +568,54 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
         if notes:
             out["tactical_notes"] = notes
 
+        # Attach `max_cycle_variant` on non-lethal <5-card top plays (critical for 0-discard / Burglar deck cycling!)
+        has_baron = state.has_joker("j_baron")
+        has_shoot_moon = state.has_joker("j_shoot_the_moon")
+        has_blackboard = state.has_joker("j_blackboard")
+        top_slice = refine_pool[:top_k]
+        for c in top_slice:
+            if c["lethal"] or c.get("reordered_lethal") or len(c["indices"]) >= max_play:
+                continue
+            base_idx_set = set(c["indices"])
+            best_cycle: dict[str, Any] | None = None
+            best_cycle_key: tuple[int, int, int] = (0, 0, 0)
+            for alt in candidates:
+                if len(alt["indices"]) <= len(c["indices"]):
+                    continue
+                if (
+                    alt["exact_score"] != c["exact_score"]
+                    or alt["glass_cards_played"] > c["glass_cards_played"]
+                    or alt["_net_dollars"] < c["_net_dollars"]
+                    or alt["_raw_blue_seals"] < c["_raw_blue_seals"]
+                ):
+                    continue
+                if not base_idx_set.issubset(alt["indices"]):
+                    continue
+                extras = [x for x in alt["_played_objs"] if x.index not in base_idx_set]
+                if any(x.hidden or is_value_hold_card(x, has_baron, has_shoot_moon) for x in extras):
+                    continue
+                red_dump = (
+                    sum(
+                        1
+                        for x in extras
+                        if x.is_stone or not (x.matches_suit("S", ctx.smeared) or x.matches_suit("C", ctx.smeared))
+                    )
+                    if has_blackboard
+                    else 0
+                )
+                ck = (len(extras), red_dump, -sum(x.effective_rank_id() for x in extras))
+                if ck > best_cycle_key:
+                    best_cycle_key = ck
+                    best_cycle = {
+                        "indices": alt["indices"],
+                        "extra_junk_dumped": [x.short_label() for x in extras],
+                        "cards_cycled": len(alt["indices"]),
+                    }
+            if best_cycle is not None:
+                c["max_cycle_variant"] = best_cycle
+
         out["top_plays"] = [
-            {k: v for k, v in c.items() if not k.startswith("_")} for c in refine_pool[:top_k]
+            {k: v for k, v in c.items() if not k.startswith("_")} for c in top_slice
         ]
         if lethal_value_play:
             out["value_maximizing_lethal_play"] = lethal_value_play
@@ -553,6 +660,50 @@ def build_advice_context(state: GameStateModel, top_k: int = 5) -> dict[str, Any
                     "recommended_joker_names": [state.jokers.cards[i].name for i in s_perm],
                     "note": "Estimated on representative primary hand (order Jokers before next blind).",
                 }
+
+        # Boss-prep Shop readiness check (last Shop before Boss Blind: Big Blind defeated/skipped, Boss upcoming)
+        choices = state.blinds.choices if isinstance(state.blinds.choices, dict) else {}
+        big_status = (choices.get("big") or {}).get("status") if isinstance(choices.get("big"), dict) else None
+        boss_info = choices.get("boss") if isinstance(choices.get("boss"), dict) else None
+        if (
+            boss_info
+            and big_status in ("Defeated", "Skipped")
+            and boss_info.get("status") != "Defeated"
+            and int(boss_info.get("chips_target") or 0) > 0
+        ):
+            boss_key = str(boss_info.get("key") or "")
+            boss_name = str(boss_info.get("name") or "Boss Blind")
+            boss_target = int(boss_info["chips_target"])
+            rp, rh, _ = build_representative_hand(state)
+            r1 = score_play(state, rp, rh, card_sharp_active_override=False)
+            opt1 = suggest_optimal_joker_order(state, rp, rh, card_sharp_active_override=False)
+            s1 = opt1[1].total_score if opt1 else r1.total_score
+            if state.has_joker("j_card_sharp") and boss_key != "bl_eye":
+                r_rep = score_play(state, rp, rh, card_sharp_active_override=True)
+                opt_rep = suggest_optimal_joker_order(state, rp, rh, card_sharp_active_override=True)
+                s_rep = opt_rep[1].total_score if opt_rep else r_rep.total_score
+            else:
+                s_rep = s1
+            base_hands = max(1, state.current_round.hands_left or 4)
+            eff_hands = 1 if boss_key == "bl_needle" else (base_hands + (3 if state.has_joker("j_burglar") else 0))
+            est_cap = s1 + max(0, eff_hands - 1) * s_rep
+            ratio = round(est_cap / float(boss_target), 2)
+            readiness: dict[str, Any] = {
+                "boss": boss_name,
+                "boss_key": boss_key,
+                "target": boss_target,
+                "est_round_capacity": est_cap,
+                "ratio": ratio,
+            }
+            if ratio < 1.0:
+                readiness["advisory"] = "Power deficit before Boss — prioritize scoring Jokers/Planets/rerolls over long-term vouchers!"
+                smart_pauses.append(
+                    f"Boss-prep power gap: estimated round capacity ({est_cap:,}) is below upcoming {boss_name} "
+                    f"target ({boss_target:,}, {ratio:.2f}x) — prioritize scoring upgrades before leaving Shop."
+                )
+            elif ratio < 1.2:
+                readiness["advisory"] = "Tight margin vs upcoming Boss (<1.2x) — favor immediate scoring power."
+            out["upcoming_boss_readiness"] = readiness
 
         jokers_full = state.jokers.limit > 0 and state.jokers.count >= state.jokers.limit
         for sj in state.shop.jokers.cards:

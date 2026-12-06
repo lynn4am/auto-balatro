@@ -161,6 +161,8 @@ class CardAreaModel(BaseModel):
     count: int = 0
     limit: int = 0
     highlighted_limit: int = 5
+    sort_mode: str | None = None
+    includes_hidden_hand_cards: int = 0
     cards: list[CardModel] = Field(default_factory=list)
 
 
@@ -287,6 +289,7 @@ class FullDeckSummaryModel(BaseModel):
 
 class GameStateModel(BaseModel):
     bridge_schema_version: int | None = None
+    fps: int | None = None
     phase: str = "UNKNOWN"
     stage: str = "OTHER"
     is_pack_phase: bool = False

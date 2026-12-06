@@ -1168,3 +1168,181 @@ async def test_execute_action_propagates_timeout_settled_false(monkeypatch):
     assert res["ok"] is True
     assert res["action_settled"] is False
     assert "timed out" in res["bridge_warning"]
+
+
+def test_hidden_held_card_audit_exempt_and_rank_bounds_guard():
+    from auto_balatro.audit import compute_play_prediction, evaluate_play_audit
+
+    # Hand sorted by rank (`desc`): [0:A♠, 1:4♥, 2:??(hidden), 3:2♣] -> rank_bounds MUST be "2..4"
+    hand_desc = [
+        make_card(0, "A", "S"),
+        make_card(1, "4", "H"),
+        CardModel(index=2, key="hidden", name="Face-down Card", hidden=True),
+        make_card(3, "2", "C"),
+    ]
+    st_desc = GameStateModel(
+        bridge_schema_version=5,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        run=RunInfoModel(ante=2, round=4),
+        hand=CardAreaModel(count=4, limit=8, sort_mode="desc", cards=hand_desc),
+    )
+    ctx_desc = build_advice_context(st_desc, top_k=2)
+    hidden_entry = [h for h in ctx_desc["hand"] if h["index"] == 2][0]
+    assert hidden_entry["rank_bounds"] == "2..4"
+
+    # Held hidden card MUST exempt play from score audit false alarms!
+    pred = compute_play_prediction(st_desc, cards=[0])
+    assert pred is not None and pred.has_hidden_cards is True
+    after_surprise = st_desc.model_copy(
+        update={"current_round": CurrentRoundModel(hands_left=3, chips_scored=pred.predicted_score * 2)}
+    )
+    assert evaluate_play_audit(pred, after_surprise, audit_log_path=None) is None
+
+    # Suit-sorted OR manually dragged non-monotonic hand MUST NOT emit misleading `rank_bounds`!
+    st_suit = st_desc.model_copy(
+        update={"hand": CardAreaModel(count=4, limit=8, sort_mode="suit desc", cards=hand_desc)}
+    )
+    ctx_suit = build_advice_context(st_suit, top_k=2)
+    assert "rank_bounds" not in [h for h in ctx_suit["hand"] if h["index"] == 2][0]
+
+    hand_dragged = [
+        make_card(0, "2", "C"),
+        CardModel(index=1, key="hidden", name="Face-down Card", hidden=True),
+        make_card(2, "A", "S"),
+    ]
+    st_drag = st_desc.model_copy(
+        update={"hand": CardAreaModel(count=3, limit=8, sort_mode="desc", cards=hand_dragged)}
+    )
+    ctx_drag = build_advice_context(st_drag, top_k=2)
+    assert "rank_bounds" not in [h for h in ctx_drag["hand"] if h["index"] == 1][0]
+
+
+def test_zero_discard_burglar_max_cycle_variant_and_remaining_deck_counts():
+    # Burglar (0 discards): non-lethal High Card Q♠ + 4 plain junk + 1 protected held Steel 3♦
+    hand = [
+        make_card(0, "Q", "S"),
+        make_card(1, "9", "H"),
+        make_card(2, "7", "D"),
+        make_card(3, "5", "C"),
+        make_card(4, "2", "H"),
+        make_card(5, "3", "D", enhancement="m_steel"),
+    ]
+    deck = [make_card(0, "A", "S"), make_card(1, "K", "S"), make_card(2, "K", "H")]
+    state = GameStateModel(
+        bridge_schema_version=5,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        current_round=CurrentRoundModel(hands_left=7, discards_left=0, chips_scored=0),
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_big", name="Big Blind", chips_target=5000)),
+        poker_hands={"High Card": PokerHandStats(level=5, chips=45, mult=5)},
+        hand=CardAreaModel(count=6, limit=8, highlighted_limit=5, cards=hand),
+        deck_remaining=CardAreaModel(count=3, includes_hidden_hand_cards=0, cards=deck),
+    )
+    ctx = build_advice_context(state, top_k=3)
+    top0 = ctx["top_plays"][0]
+    assert top0["indices"] == [0]
+    assert "max_cycle_variant" in top0
+    mcv = top0["max_cycle_variant"]
+    assert mcv["cards_cycled"] == 5
+    # Must dump all 4 plain junk cards (1,2,3,4) while NEVER dumping held Steel card (5)!
+    assert set(mcv["indices"]) == {0, 1, 2, 3, 4}
+    assert 5 not in mcv["indices"]
+    # Even with discards_left == 0, remaining suit & rank distributions are visible!
+    da = ctx["discard_analysis"]
+    assert da["remaining_suits"] == {"S": 2, "H": 1}
+    assert da["remaining_ranks"] == {"A": 1, "K": 2}
+
+    # On The Tooth (-$1/card), dumping extra kickers loses money -> NO max_cycle_variant!
+    st_tooth = state.model_copy(
+        update={
+            "blinds": BlindsContainerModel(
+                active=ActiveBlindModel(key="bl_tooth", name="The Tooth", boss=True, chips_target=5000)
+            )
+        }
+    )
+    ctx_t = build_advice_context(st_tooth, top_k=2)
+    assert "max_cycle_variant" not in ctx_t["top_plays"][0]
+
+
+def test_boss_prep_shop_readiness_and_low_fps_warning():
+    # Boss-prep Shop (Big Defeated, Boss target 100,000, weak build + low FPS=2!)
+    st_weak = GameStateModel(
+        bridge_schema_version=5,
+        fps=2,
+        phase="SHOP",
+        stage="RUN",
+        ready_for_input=True,
+        current_round=CurrentRoundModel(hands_left=4),
+        blinds=BlindsContainerModel(
+            choices={
+                "small": {"key": "bl_small", "name": "Small Blind", "status": "Defeated", "chips_target": 50000},
+                "big": {"key": "bl_big", "name": "Big Blind", "status": "Defeated", "chips_target": 75000},
+                "boss": {"key": "bl_wall", "name": "The Wall", "status": "Upcoming", "chips_target": 100000},
+            }
+        ),
+        poker_hands={"Pair": PokerHandStats(level=2, chips=25, mult=3, played=5)},
+        shop=ShopModel(),
+    )
+    ctx_w = build_advice_context(st_weak)
+    assert "low_fps_warning" in ctx_w and "2 FPS" in ctx_w["low_fps_warning"]
+    assert ctx_w["upcoming_boss_readiness"]["boss"] == "The Wall"
+    assert ctx_w["upcoming_boss_readiness"]["ratio"] < 1.0
+    assert any("Boss-prep power gap" in p for p in ctx_w.get("smart_pause_triggers", []))
+
+
+@pytest.mark.asyncio
+async def test_auto_cash_out_play_preserves_score_audit_and_rpc_error_detail(monkeypatch):
+    import httpx
+
+    pre_state = GameStateModel(
+        bridge_schema_version=5,
+        phase="SELECTING_HAND",
+        stage="RUN",
+        ready_for_input=True,
+        run=RunInfoModel(ante=1, round=1, dollars=4),
+        current_round=CurrentRoundModel(hands_left=4, chips_scored=0),
+        blinds=BlindsContainerModel(active=ActiveBlindModel(key="bl_small", name="Small Blind", chips_target=50)),
+        hand=CardAreaModel(
+            count=2, limit=8, cards=[make_card(0, "A", "S"), make_card(1, "A", "H")]
+        ),
+    )
+    shop_after = GameStateModel(
+        bridge_schema_version=5, phase="SHOP", stage="RUN", ready_for_input=True, shop=ShopModel()
+    )
+    calls: list[tuple[str, dict[str, Any]]] = []
+    seq = [pre_state, shop_after]
+
+    class FakeAutoCashClient(BalatroBridgeClient):
+        async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            calls.append((method, params or {}))
+            # Predicted Pair of Aces is 32*2=64; report actual 200 to prove audit still fires across auto_cash_out!
+            return {"settled": True, "auto_cashed_out": True, "pre_cash_out_chips_scored": 200}
+
+        async def get_state(self, include_hidden: bool = False) -> GameStateModel:
+            return seq.pop(0) if seq else shop_after
+
+    monkeypatch.setattr(mcp_mod, "_client", FakeAutoCashClient(AutoBalatroConfig()))
+    monkeypatch.setenv("AUTO_BALATRO_DISABLE_AUDIT", "1")
+    res = await mcp_mod.balatro_execute_action(action="play", cards=[0, 1], auto_cash_out=True)
+    assert res["ok"] is True
+    assert calls[0][1]["auto_cash_out"] is True
+    assert res["auto_cashed_out"] is True
+    assert res["phase"] == "SHOP"
+    assert res["score_audit_mismatch"]["predicted_score"] == 64
+    assert res["score_audit_mismatch"]["actual_score"] == 200
+
+    # Verify empty httpx.ReadTimeout("") produces non-empty error message
+    class TimeoutClient(BalatroBridgeClient):
+        def _get_async_client(self):
+            class _Dummy:
+                async def post(self, *args, **kwargs):
+                    raise httpx.ReadTimeout("")
+            return _Dummy()
+
+    tc = TimeoutClient(AutoBalatroConfig())
+    with pytest.raises(mcp_mod.BalatroRPCError) as ei:
+        await tc.call("health")
+    assert "ReadTimeout" in str(ei.value)

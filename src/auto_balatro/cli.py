@@ -181,6 +181,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
     if sys_name == "Darwin" and cfg.balatro_path.suffix == ".app":
         love_bin = cfg.balatro_path / "Contents/MacOS/love"
         env["DYLD_INSERT_LIBRARIES"] = str(cfg.lovely_dylib_path)
+        # Do NOT wrap `love_bin` inside `/usr/bin/caffeinate` directly: macOS SIP strips
+        # DYLD_INSERT_LIBRARIES from SIP-protected Apple binaries. Attach `caffeinate -di -w <pid>` after spawn instead!
         cmd = [str(love_bin)]
         cwd = str(cfg.balatro_path.parent)
     elif sys_name == "Linux":
@@ -217,6 +219,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
         else:
             popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+
+    # On macOS, attach a lightweight `caffeinate -di -w <pid>` watcher that exits automatically with Balatro
+    if sys_name == "Darwin":
+        caff = shutil.which("caffeinate")
+        if caff:
+            subprocess.Popen(
+                [caff, "-di", "-w", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
     if args.wait_ready or args.background:
         deadline = time.time() + 20.0

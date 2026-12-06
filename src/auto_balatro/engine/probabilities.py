@@ -28,8 +28,8 @@ def _hypergeom_at_least(population: int, successes_in_pop: int, draws: int, min_
     return round(numer / denom, 4)
 
 
-def _is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> bool:
-    """Cards that should NEVER be suggested as throwaway discards by default."""
+def is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> bool:
+    """Cards that should NEVER be suggested as throwaway discards/kickers by default."""
     if c.debuff or c.hidden:
         return False
     if c.enhancement in ("m_steel", "m_gold", "m_glass"):
@@ -43,6 +43,9 @@ def _is_value_hold_card(c: CardModel, has_baron: bool, has_shoot_moon: bool) -> 
     if has_shoot_moon and c.effective_rank_id() == 12:
         return True
     return False
+
+
+_is_value_hold_card = is_value_hold_card
 
 
 def _select_safe_discards(
@@ -151,8 +154,9 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
     hand = state.hand.cards
     deck = state.deck_remaining.cards
     discards_left = state.current_round.discards_left
-    n_deck = len(deck)
-    max_discard = min(state.hand.highlighted_limit or 5, len(hand), n_deck)
+    n_pool = len(deck)
+    true_deck_count = state.deck_remaining.count if state.deck_remaining.count > 0 else n_pool
+    max_discard = min(state.hand.highlighted_limit or 5, len(hand), true_deck_count)
     free_cons_slots = max(0, (state.consumables.limit or 2) - state.consumables.count)
 
     special_in_deck = {
@@ -166,11 +170,32 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
     }
     special_in_deck = {k: v for k, v in special_in_deck.items() if v > 0}
 
-    if discards_left <= 0 or n_deck == 0 or not hand:
+    remaining_suits = {
+        s: cnt
+        for s in ("S", "H", "C", "D")
+        if (cnt := sum(1 for c in deck if not c.is_stone and c.suit == s)) > 0
+    }
+    rank_order_desc = ("A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2")
+    raw_rank_counts = Counter(c.rank for c in deck if c.rank and not c.is_stone)
+    remaining_ranks = {r: raw_rank_counts[r] for r in rank_order_desc if raw_rank_counts.get(r, 0) > 0}
+    stone_rem = sum(1 for c in deck if c.is_stone)
+    if stone_rem > 0:
+        remaining_ranks["Stone"] = stone_rem
+
+    base_meta: dict[str, Any] = {
+        "discards_left": discards_left,
+        "deck_remaining": true_deck_count,
+        "remaining_suits": remaining_suits,
+        "remaining_ranks": remaining_ranks,
+        "special_cards_in_deck": special_in_deck,
+    }
+    if state.deck_remaining.includes_hidden_hand_cards > 0:
+        base_meta["unseen_pool_includes_hidden_hand_cards"] = state.deck_remaining.includes_hidden_hand_cards
+
+    n_deck = n_pool
+    if discards_left <= 0 or true_deck_count == 0 or n_deck == 0 or not hand:
         return {
-            "discards_left": discards_left,
-            "deck_remaining": n_deck,
-            "special_cards_in_deck": special_in_deck,
+            **base_meta,
             "plans": [],
         }
 
@@ -418,9 +443,7 @@ def compute_discard_outs(state: GameStateModel) -> dict[str, Any]:
     clean_plans = [{k: v for k, v in p.items() if not k.startswith("_")} for p in plans[:5]]
 
     out: dict[str, Any] = {
-        "discards_left": discards_left,
-        "deck_remaining": n_deck,
-        "special_cards_in_deck": special_in_deck,
+        **base_meta,
         "plans": clean_plans,
     }
     alerts = _joker_discard_alerts(state)

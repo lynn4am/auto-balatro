@@ -59,9 +59,9 @@ Core Behavioral Principles (Advisor-First):
    - Use `balatro_highlight_suggestion` with `intent="play"` (blue), `intent="discard"` (red), or `intent="buy"` on Shop/Pack `target_area` (`shop_jokers`, `shop_vouchers`, `shop_boosters`, `pack`) so the player sees unambiguous native highlights and floating pixel cues without switching focus back to count card slots.
 3. ONLY call `balatro_execute_action` when the user EXPLICITLY asks you to act for them, respecting Checkpointed Autopilot tiers:
    - Single-Blind Autopilot: finish the current blind and pause at Round Eval / Shop.
-   - Per-Ante Cruise (default for multi-round autopilot): cruise through each Ante, output a concise 2-line post-Boss summary (core build scaling, cash/interest, next Ante Boss preview), and continue.
-   - Mandatory Smart Pause: whenever `smart_pause_triggers` is non-empty (S-tier Joker with full slots, Spectral Pack, build-counter Boss Blind, scarce Glass shatter risk, survival danger, or Obelisk/Ride the Bus/The Ox hazard), STOP and present a crisp 2-option decision to the user before proceeding.
-   - Use atomic `joker_order` / `hand_order` + short `toast_text` directly on `play` / `discard` / `use_consumable` to avoid multi-step stutter and narrate key moves cleanly inside the game window.
+   - Per-Ante Cruise (default for multi-round autopilot): cruise through each Ante, keeping routine transition plays/discards/waits silent in chat (relying on concise in-game `toast_text` for visual narration). Only write chat updates for: (1) concise 2-line post-Boss Ante summaries, (2) major Shop build pivots/purchases, and (3) mandatory Smart Pauses or `low_fps_warning` alerts.
+   - Mandatory Smart Pause: whenever `smart_pause_triggers` is non-empty (S-tier Joker with full slots, Spectral Pack, build-counter Boss Blind, Boss-prep Shop power gap, scarce Glass shatter risk, survival danger, or Obelisk/Ride the Bus/The Ox hazard), STOP and present a crisp 2-option decision to the user before proceeding.
+   - Use atomic `joker_order` / `hand_order` + short `toast_text` directly on `play` / `discard` / `use_consumable`, and pass `auto_cash_out=True` on lethal `play` calls when no end-of-round detour is needed to land directly in Shop in one tool call!
 """
 
 mcp = MCPServer(
@@ -483,6 +483,7 @@ async def balatro_execute_action(
     area: Literal["jokers", "vouchers", "boosters"] | None = None,
     index: int | None = None,
     buy_and_use: bool = False,
+    auto_cash_out: bool = False,
     skip_pack: bool = False,
     deck: str | None = None,
     stake: int | None = None,
@@ -499,7 +500,9 @@ async def balatro_execute_action(
     - `start_run`: optional `deck` (e.g. 'b_red'), `stake` (1..8), `seed`
     - `rearrange`: `target` ('jokers'|'hand'|'consumables') + `order` (0-based permutation)
     - `play` / `discard`: `cards` (0-based hand indices; if omitted, uses currently highlighted cards),
-      plus optional atomic `joker_order`, `hand_order`, and short `toast_text` (eliminates extra turns!).
+      plus optional atomic `joker_order`, `hand_order`, `toast_text`, and (on `play`) `auto_cash_out=True`
+      to seamlessly collect rewards and land directly in SHOP on lethal clears (automatically pauses at
+      Ante 8 `WIN_SCREEN` and preserves exact score auditing!).
       For `play`, passing non-ascending indices like `[3, 2]` automatically aligns their left-to-right `T.x`
       order so card `3` triggers first (critical for Hanging Chad / Photograph).
     - `select_blind` / `skip_blind` / `reroll_boss` / `continue_endless` / `cash_out` / `next_round` / `reroll`:
@@ -528,6 +531,8 @@ async def balatro_execute_action(
             params["joker_order"] = joker_order
         if hand_order is not None:
             params["hand_order"] = hand_order
+        if action == "play" and auto_cash_out:
+            params["auto_cash_out"] = True
     elif action == "buy":
         params = {"area": area or "jokers", "index": index, "buy_and_use": buy_and_use}
     elif action == "sell":
@@ -570,8 +575,19 @@ async def balatro_execute_action(
         summary["action_settled"] = False
         if rpc_res.get("warning"):
             summary["bridge_warning"] = str(rpc_res["warning"])
+    if isinstance(rpc_res, dict) and rpc_res.get("auto_cashed_out") is True:
+        summary["auto_cashed_out"] = True
     if action == "play":
-        mismatch = evaluate_play_audit(play_prediction, fresh)
+        pre_cash_chips = (
+            rpc_res.get("pre_cash_out_chips_scored")
+            if isinstance(rpc_res, dict) and rpc_res.get("pre_cash_out_chips_scored") is not None
+            else None
+        )
+        mismatch = evaluate_play_audit(
+            play_prediction,
+            fresh,
+            chips_scored_override=int(pre_cash_chips) if pre_cash_chips is not None else None,
+        )
         if mismatch is not None:
             summary["score_audit_mismatch"] = mismatch
     summary.update(_detect_staleness(fresh))

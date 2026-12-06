@@ -359,6 +359,8 @@ def score_play(
 
     if any(c.hidden for c in played_cards):
         rng_notes.append("Includes face-down card(s); hidden cards are conservatively treated as 0 bonus")
+    if any(c.hidden for c in held_cards):
+        rng_notes.append("Includes face-down held card(s); hidden Steel/Baron/Queen bonuses conservatively treated as 0")
 
     # Boss Blind non-blocking hazard warnings (The Ox, The Tooth, The Hook, Verdant Leaf)
     if blind_key == "bl_ox":

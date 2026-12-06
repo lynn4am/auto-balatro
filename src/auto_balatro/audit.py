@@ -24,6 +24,7 @@ class PlayPrediction:
     prev_round: int
     prev_ante: int
     has_score_rng: bool
+    has_hidden_cards: bool
     played_labels: list[str]
     joker_keys: list[str]
     blind_key: str
@@ -79,6 +80,7 @@ def compute_play_prediction(
     has_rng = any(not n.startswith("Glass shatter") for n in res.rng_notes) or any(
         (not j.debuff and not j.hidden and j.key in RNG_SCORE_JOKERS) for j in jokers
     )
+    has_hidden = any(c.hidden for c in (*played, *held, *jokers))
     blind_key = state.blinds.active.key if (state.blinds.active and not state.blinds.active.disabled) else ""
 
     return PlayPrediction(
@@ -88,6 +90,7 @@ def compute_play_prediction(
         prev_round=state.run.round,
         prev_ante=state.run.ante,
         has_score_rng=has_rng,
+        has_hidden_cards=has_hidden,
         played_labels=[c.short_label() for c in played],
         joker_keys=[j.key for j in jokers],
         blind_key=blind_key,
@@ -101,18 +104,21 @@ def evaluate_play_audit(
     prediction: PlayPrediction | None,
     after_state: GameStateModel,
     *,
+    chips_scored_override: int | None = None,
     threshold: float = 0.01,
     audit_log_path: Path | None | object = _UNSET,
 ) -> dict[str, Any] | None:
     """Compare predicted deterministic score against actual round chips delta after `play` settles."""
-    if prediction is None or prediction.has_score_rng:
+    if prediction is None or prediction.has_score_rng or prediction.has_hidden_cards:
         return None
-    if after_state.stage != "RUN" or after_state.run.round != prediction.prev_round:
-        return None
-    if after_state.phase not in ("SELECTING_HAND", "ROUND_EVAL", "GAME_OVER"):
-        return None
-
-    actual_delta = int(after_state.current_round.chips_scored) - prediction.prev_chips_scored
+    if chips_scored_override is not None:
+        actual_delta = int(chips_scored_override) - prediction.prev_chips_scored
+    else:
+        if after_state.stage != "RUN" or after_state.run.round != prediction.prev_round:
+            return None
+        if after_state.phase not in ("SELECTING_HAND", "ROUND_EVAL", "GAME_OVER"):
+            return None
+        actual_delta = int(after_state.current_round.chips_scored) - prediction.prev_chips_scored
     if actual_delta <= 0 or prediction.predicted_score <= 0:
         return None
 

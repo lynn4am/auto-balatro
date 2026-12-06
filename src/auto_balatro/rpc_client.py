@@ -19,7 +19,7 @@ class BalatroRPCError(RuntimeError):
 
 
 class BalatroBridgeClient:
-    def __init__(self, config: AutoBalatroConfig | None = None, timeout: float = 30.0) -> None:
+    def __init__(self, config: AutoBalatroConfig | None = None, timeout: float = 32.0) -> None:
         self.config = config or load_config()
         self.timeout = timeout
         self._req_id = 0
@@ -69,7 +69,8 @@ class BalatroBridgeClient:
                 "Make sure Balatro was launched with Lovely (`uv run auto-balatro launch --background`).",
             ) from exc
         except httpx.HTTPError as exc:
-            raise BalatroRPCError(-32098, "HTTP_ERROR", str(exc)) from exc
+            detail = str(exc) or repr(exc)
+            raise BalatroRPCError(-32098, "HTTP_ERROR", f"{type(exc).__name__}: {detail}") from exc
 
         if data.get("error") is not None:
             err = data["error"]
