@@ -12,6 +12,8 @@ local M = {
   server_sock = nil,
   clients = {},
   pending_job = nil,
+  fps_ema = 60.0,
+  last_wall_time = nil,
 }
 
 local ERROR_CODES = {
@@ -142,14 +144,19 @@ local function handle_jsonrpc_body(client_sock, raw_body)
   end
 
   if out.deferred then
+    local req_timeout = out.timeout or 10.0
     M.pending_job = {
       sock = client_sock,
       req_id = req_id,
       method = method,
       check = out.check,
+      extra_fn = out.extra_fn,
       elapsed = 0,
+      started_at = socket.gettime(),
       min_delay = 0.08, -- wait at least ~5 frames so event queue starts
-      timeout = out.timeout or 10.0,
+      timeout = req_timeout,
+      -- Strictly below Python HTTP timeout (32s) so macOS App Nap / low-FPS never triggers hard socket ReadTimeout!
+      wall_timeout = math.min(req_timeout, 24.0),
     }
     return
   end
@@ -185,8 +192,9 @@ local function step_client(c, dt)
       elseif http_method == "GET" then
         send_http_json(c.sock, 200, "OK", {
           service = "auto-balatro-bridge",
-          version = "0.4.0",
+          version = "0.4.1",
           bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
+          fps = state_mod.live_fps,
           phase = state_mod.get_state_name(G and G.STATE),
         })
         return true
@@ -226,6 +234,19 @@ local function step_client(c, dt)
 end
 
 function M.update(dt)
+  -- Measure real wall-clock FPS so occluded-window macOS App Nap (~1 FPS) is detected immediately!
+  local now = socket.gettime()
+  if M.last_wall_time then
+    local wall_dt = now - M.last_wall_time
+    if wall_dt > 0.0005 then
+      local inst_fps = math.max(0.1, math.min(240.0, 1.0 / wall_dt))
+      local alpha = math.min(0.85, wall_dt * 1.5)
+      M.fps_ema = M.fps_ema * (1.0 - alpha) + inst_fps * alpha
+    end
+  end
+  M.last_wall_time = now
+  state_mod.live_fps = math.floor(M.fps_ema + 0.5)
+
   -- Always advance wall-clock toast animations/dismissal cleanly every frame!
   if actions_mod.update_toast then
     pcall(actions_mod.update_toast, dt or 0.016)
@@ -274,20 +295,41 @@ function M.update(dt)
       M.pending_job = nil
     else
       job.elapsed = job.elapsed + (dt or 0.016)
-      if job.elapsed >= job.min_delay then
+      local wall_elapsed = now - (job.started_at or now)
+      if job.elapsed >= job.min_delay or wall_elapsed >= job.min_delay then
         local ok_chk, settled = pcall(job.check)
         if ok_chk and settled then
           M.pending_job = nil
           local st = state_mod.get_gamestate()
           st.action_performed = job.method
           st.settled = true
+          if type(job.extra_fn) == "function" then
+            local ok_ex, extra = pcall(job.extra_fn)
+            if ok_ex and type(extra) == "table" then
+              for k, v in pairs(extra) do
+                st[k] = v
+              end
+            end
+          end
           send_rpc_result(job.sock, job.req_id, st)
-        elseif job.elapsed >= job.timeout then
+        elseif job.elapsed >= job.timeout or wall_elapsed >= (job.wall_timeout or 24.0) then
           M.pending_job = nil
           local st = state_mod.get_gamestate()
           st.action_performed = job.method
           st.settled = false
-          st.warning = "Action timed out waiting for animation settlement; returning latest state"
+          st.warning = string.format(
+            "Action timed out after %.1fs wall time (fps=%d) waiting for animation settlement; returning latest state",
+            wall_elapsed,
+            state_mod.live_fps or 0
+          )
+          if type(job.extra_fn) == "function" then
+            local ok_ex, extra = pcall(job.extra_fn)
+            if ok_ex and type(extra) == "table" then
+              for k, v in pairs(extra) do
+                st[k] = v
+              end
+            end
+          end
           send_rpc_result(job.sock, job.req_id, st)
         end
       end

@@ -5,6 +5,7 @@ local json = require("auto_balatro.json")
 
 local M = {
   BRIDGE_SCHEMA_VERSION = 5,
+  live_fps = nil,
 }
 
 local PACK_STATE_NAMES = {
@@ -313,6 +314,7 @@ local function extract_area(area, include_hidden, mask_hidden)
     count = #cards,
     limit = (area.config and area.config.card_limit) or 0,
     highlighted_limit = (area.config and area.config.highlighted_limit) or 0,
+    sort_mode = (area.config and area.config.sort) or nil,
     cards = json.array(cards),
   }
 end
@@ -476,6 +478,7 @@ function M.get_gamestate(opts)
   local win_screen_active = (G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil and G.STATE == G.STATES.ROUND_EVAL) or false
   local res = {
     bridge_schema_version = M.BRIDGE_SCHEMA_VERSION,
+    fps = M.live_fps,
     phase = phase_name,
     stage = (G.STAGE == G.STAGES.RUN and "RUN") or (G.STAGE == G.STAGES.MAIN_MENU and "MAIN_MENU") or "OTHER",
     is_pack_phase = M.is_pack_state(G.STATE),
@@ -629,11 +632,24 @@ function M.get_gamestate(opts)
   res.consumables = extract_area(G.consumeables, include_hidden, false)
 
   -- Remaining deck: sort canonically when not include_hidden so draw order is never leaked!
+  -- Matches vanilla `UI_definitions.lua:3264`: when `not include_hidden`, any face-down (`facing == "back"`)
+  -- cards in `G.hand` are merged into the sorted unseen card pool while preserving `count = #G.deck.cards`
+  -- (keeps Blue Joker chip math exact AND eliminates deck-subtraction side-channel leaks!).
   if G.deck and type(G.deck.cards) == "table" then
+    local true_deck_count = #G.deck.cards
     local deck_cards = {}
     for i, c in ipairs(G.deck.cards) do
       -- Deck cards sit face-down in G.deck physically, so mask_hidden=false because viewing remaining deck is public in Balatro UI!
       deck_cards[i] = extract_card(c, i - 1, true, false)
+    end
+    local hidden_hand_merged = 0
+    if not include_hidden and G.hand and type(G.hand.cards) == "table" then
+      for _, hc in ipairs(G.hand.cards) do
+        if hc.facing == "back" then
+          hidden_hand_merged = hidden_hand_merged + 1
+          deck_cards[#deck_cards + 1] = extract_card(hc, #deck_cards, true, false)
+        end
+      end
     end
     if not include_hidden then
       table.sort(deck_cards, function(a, b)
@@ -652,11 +668,12 @@ function M.get_gamestate(opts)
       end
     end
     res.deck_remaining = {
-      count = #deck_cards,
+      count = true_deck_count,
+      includes_hidden_hand_cards = hidden_hand_merged,
       cards = json.array(deck_cards),
     }
   else
-    res.deck_remaining = { count = 0, cards = json.array({}) }
+    res.deck_remaining = { count = 0, includes_hidden_hand_cards = 0, cards = json.array({}) }
   end
 
   res.discard_count = (G.discard and G.discard.cards and #G.discard.cards) or 0

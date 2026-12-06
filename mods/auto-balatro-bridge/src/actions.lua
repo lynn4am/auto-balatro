@@ -23,12 +23,13 @@ local function ok_immediate(extra)
   return { ok = true, result = data }
 end
 
-local function ok_deferred(check_fn, timeout_sec)
+local function ok_deferred(check_fn, timeout_sec, extra_fn)
   return {
     ok = true,
     deferred = true,
     timeout = timeout_sec or 10.0,
     check = check_fn,
+    extra_fn = extra_fn,
   }
 end
 
@@ -523,8 +524,9 @@ ENDPOINTS.health = function(_params)
   local res = {
     status = "ok",
     mod = "auto-balatro-bridge",
-    version = "0.4.0",
+    version = "0.4.1",
     bridge_schema_version = state_mod.BRIDGE_SCHEMA_VERSION,
+    fps = state_mod.live_fps,
     phase = state_mod.get_state_name(G and G.STATE),
     ready_for_input = state_mod.is_ready_for_input(),
   }
@@ -781,6 +783,9 @@ ENDPOINTS.play = function(params)
   end
 
   local prev_hands_left = G.GAME.current_round.hands_left
+  local auto_cash_out = (params.auto_cash_out == true)
+  local cashed_out_triggered = false
+  local pre_cash_out_chips = nil
   G.FUNCS.play_cards_from_highlighted(play_btn)
 
   if params.wait == false then
@@ -791,7 +796,18 @@ ENDPOINTS.play = function(params)
     if G.STATE == G.STATES.GAME_OVER then
       return true
     end
+    if cashed_out_triggered then
+      return state_mod.is_ready_for_input() and G.STATE == G.STATES.SHOP and G.shop_jokers ~= nil
+    end
     if state_mod.is_round_eval_ready() then
+      local is_win_overlay = (G.GAME and G.GAME.won == true and G.OVERLAY_MENU ~= nil)
+      if auto_cash_out and not is_win_overlay then
+        -- Capture round chips BEFORE cash_out resets round state so Python score audit remains 100% exact!
+        pre_cash_out_chips = (G.GAME and G.GAME.chips) or 0
+        cashed_out_triggered = true
+        G.FUNCS.cash_out({ config = {} })
+        return false
+      end
       return true
     end
     if not state_mod.is_ready_for_input() then
@@ -801,7 +817,15 @@ ENDPOINTS.play = function(params)
       return true
     end
     return false
-  end, 25.0)
+  end, 24.0, function()
+    if cashed_out_triggered then
+      return {
+        auto_cashed_out = true,
+        pre_cash_out_chips_scored = pre_cash_out_chips,
+      }
+    end
+    return nil
+  end)
 end
 
 -- Discard cards (optional atomic `joker_order` / `hand_order` / `toast_text`)
